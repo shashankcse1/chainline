@@ -7,7 +7,6 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.sql.CallableStatement;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
@@ -19,33 +18,37 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.ConcurrentHashMap;
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
+import jakarta.annotation.PreDestroy;
 import org.springframework.stereotype.Component;
 
 @Component
 public class JdbcConnector {
     private final ObjectMapper mapper;
     private final ChainlineProperties properties;
+    private final Map<String, PooledSource> pools = new ConcurrentHashMap<>();
 
     public JdbcConnector(ObjectMapper mapper, ChainlineProperties properties) {
         this.mapper = mapper;
         this.properties = properties;
     }
 
-    public StepResult execute(String kind, JsonNode connectionConfig, JsonNode step) {
+    public StepResult execute(String connectionId, String kind, JsonNode connectionConfig, JsonNode step) {
         String dialect = normalizeKind(kind);
-        try (Connection connection = open(dialect, connectionConfig)) {
+        try (Connection connection = open(connectionId, dialect, connectionConfig)) {
             int timeoutSec = Math.max(1, step.path("timeoutMs").asInt(connectionConfig.path("timeoutMs").asInt(properties.getDefaultTimeoutMs())) / 1000);
             connection.setNetworkTimeout(Runnable::run, timeoutSec * 1000);
-            String operation = step.path("operation").asText("table").toLowerCase(Locale.ROOT);
             return executeOn(dialect, connection, step, timeoutSec);
         } catch (Exception ex) {
             return StepResult.fail(ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage(), null);
         }
     }
 
-    public StepResult executeTransaction(String kind, JsonNode connectionConfig, JsonNode steps) {
+    public StepResult executeTransaction(String connectionId, String kind, JsonNode connectionConfig, JsonNode steps) {
         String dialect = normalizeKind(kind);
-        try (Connection connection = open(dialect, connectionConfig)) {
+        try (Connection connection = open(connectionId, dialect, connectionConfig)) {
             connection.setAutoCommit(false);
             ObjectNode output = mapper.createObjectNode();
             ObjectNode results = output.putObject("steps");
@@ -67,6 +70,8 @@ public class JdbcConnector {
             } catch (Exception ex) {
                 connection.rollback();
                 return StepResult.fail(ex.getMessage(), output);
+            } finally {
+                connection.setAutoCommit(true);
             }
         } catch (Exception ex) {
             return StepResult.fail(ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage(), null);
@@ -84,9 +89,9 @@ public class JdbcConnector {
         };
     }
 
-    public StepResult test(String kind, JsonNode connectionConfig) {
+    public StepResult test(String connectionId, String kind, JsonNode connectionConfig) {
         String dialect = normalizeKind(kind);
-        try (Connection connection = open(dialect, connectionConfig);
+        try (Connection connection = open(connectionId, dialect, connectionConfig);
                 PreparedStatement statement = connection.prepareStatement(validationSql(dialect))) {
             statement.setQueryTimeout(Math.max(1, properties.getDefaultTimeoutMs() / 1000));
             try (ResultSet rs = statement.executeQuery()) {
@@ -487,15 +492,50 @@ public class JdbcConnector {
         return where;
     }
 
-    private Connection open(String dialect, JsonNode config) throws SQLException {
-        String url = config.path("jdbcUrl").asText(null);
+    public void evict(String connectionId) {
+        if (connectionId == null || connectionId.isBlank()) {
+            return;
+        }
+        PooledSource existing = pools.remove(connectionId);
+        if (existing != null) {
+            existing.dataSource.close();
+        }
+    }
+
+    @PreDestroy
+    void closePools() {
+        pools.values().forEach(pool -> pool.dataSource.close());
+        pools.clear();
+    }
+
+    private Connection open(String connectionId, String dialect, JsonNode config) throws SQLException {
+        return pool(connectionId, dialect, config).getConnection();
+    }
+
+    private HikariDataSource pool(String connectionId, String dialect, JsonNode config) {
+        String key = connectionId == null || connectionId.isBlank() ? dialect + "|" + config.toString() : connectionId;
+        String fingerprint = dialect + "|" + config.toString();
+        PooledSource existing = pools.get(key);
+        if (existing != null && fingerprint.equals(existing.fingerprint) && !existing.dataSource.isClosed()) {
+            return existing.dataSource;
+        }
+        synchronized (pools) {
+            existing = pools.get(key);
+            if (existing != null && fingerprint.equals(existing.fingerprint) && !existing.dataSource.isClosed()) {
+                return existing.dataSource;
+            }
+            if (existing != null) {
+                existing.dataSource.close();
+            }
+            HikariDataSource created = createPool(key, dialect, config);
+            pools.put(key, new PooledSource(fingerprint, created));
+            return created;
+        }
+    }
+
+    private HikariDataSource createPool(String key, String dialect, JsonNode config) {
         Properties props = new Properties();
-        if (config.hasNonNull("username")) {
-            props.setProperty("user", config.path("username").asText());
-        }
-        if (config.hasNonNull("password")) {
-            props.setProperty("password", config.path("password").asText());
-        }
+        String url = config.path("jdbcUrl").asText(null);
         if (url == null || url.isBlank()) {
             url = switch (dialect) {
                 case "mysql" -> mysqlUrl(config);
@@ -505,9 +545,25 @@ public class JdbcConnector {
                 default -> throw new IllegalArgumentException("Unsupported database kind: " + dialect);
             };
         }
-        DriverManager.setLoginTimeout(Math.max(1, config.path("timeoutMs").asInt(properties.getDefaultTimeoutMs()) / 1000));
-        return DriverManager.getConnection(url, props);
+        HikariConfig hikari = new HikariConfig();
+        hikari.setPoolName("chainline-" + key);
+        hikari.setJdbcUrl(url);
+        if (config.hasNonNull("username")) {
+            hikari.setUsername(config.path("username").asText());
+        }
+        if (config.hasNonNull("password")) {
+            hikari.setPassword(config.path("password").asText());
+        }
+        props.forEach((name, value) -> hikari.addDataSourceProperty(String.valueOf(name), value));
+        int poolSize = Math.max(1, config.path("poolSize").asInt(5));
+        hikari.setMaximumPoolSize(poolSize);
+        hikari.setMinimumIdle(Math.max(0, Math.min(poolSize, config.path("minimumIdle").asInt(1))));
+        hikari.setConnectionTimeout(Math.max(250, config.path("timeoutMs").asInt(properties.getDefaultTimeoutMs())));
+        hikari.setAutoCommit(true);
+        return new HikariDataSource(hikari);
     }
+
+    private record PooledSource(String fingerprint, HikariDataSource dataSource) {}
 
     private String mysqlUrl(JsonNode config) {
         String host = required(config, "host");

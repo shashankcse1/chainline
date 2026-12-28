@@ -34,8 +34,8 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - REST connections with GET, POST, PUT, PATCH, DELETE, HEAD, and OPTIONS
 - REST payloads: JSON, form posts, multipart file upload, and file download
 - REST auth: none, basic, bearer, API key in a header or query string, custom headers, OAuth2 client credentials, mutual TLS, Azure AD, and managed identity
-- GraphQL and SOAP/XML calls on a REST connection
-- Database connections for MySQL, SQL Server, Snowflake, and H2
+- GraphQL and SOAP/XML calls on a REST connection. A GraphQL HTTP 200 with an `errors` array fails the step unless `acceptGraphqlErrors` is true
+- Database connections for MySQL, SQL Server, Snowflake, and H2, with a JDBC connection pool per saved connection
 - Active Directory connections over JNDI/LDAP, including search, lookup, authenticate, add, modify, delete, and compare
 - File, SFTP, and object-storage connections
 - Database steps for table select/insert/update/delete/upsert, bulk update, stored procedures, and a transaction around several SQL steps
@@ -51,11 +51,13 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - Input validation before a run starts, a whole-run timeout, and loop guards on `while` and nested workflows
 - Array responses and nested `forEach` over arrays
 - Optional `failOnEmpty` so HTTP 200 with an empty array can be tracked as a failed step
-- Webhook and schedule triggers
+- Webhook and schedule triggers, with optional webhook shared-secret or HMAC authentication
+- Cancel a running or paused run
+- A wait-step timeout
 - Optional caller response: HTTP 200 with `success`, `failure`, a static value, or an `if`/`else` or `switch` body
 - Connection secrets resolved from environment variables such as `${ORDERS_MYSQL_PASSWORD}`
 - Checkpoints after every successful step
-- Pause and resume from the request body
+- Pause, resume, and cancel from the request body
 - Resume of a paused or failed run that continues from the checkpoint and skips steps that already succeeded
 - Retries with backoff, timeouts, and a per-connection circuit breaker
 - An audit log for configuration changes, runs, step input and output, retries, pauses, resumes, and compensation, with secrets trimmed
@@ -379,6 +381,8 @@ On Azure this calls the instance metadata endpoint. For a local test, set `token
 ```
 
 REST connection fields: `baseUrl`, `auth`, `defaultHeaders`, `defaultQuery`, `timeoutMs`, `healthPath`, and optional `tls`.
+
+Database connections keep a JDBC pool. `poolSize` defaults to `5`, and `minimumIdle` defaults to `1`. Updating or deleting the connection closes that pool.
 
 ### Database connections
 
@@ -816,7 +820,7 @@ Delete and compare use `dn`. Compare also needs `attribute` and `value`. Add sto
 
 ### GraphQL and SOAP
 
-A GraphQL step uses a REST connection. Chainline POSTs `{ "query", "variables" }` unless the step already has `body`.
+A GraphQL step uses a REST connection. Chainline POSTs `{ "query", "variables" }` unless the step already has `body`. If the response body has a non-empty `errors` array, the step fails with `GraphQL errors`. Set `"acceptGraphqlErrors": true` to keep that response as a successful step.
 
 ```json
 {
@@ -1181,10 +1185,10 @@ The try output includes `caught`, plus the child outputs under `try`, `catch`, a
 
 `maxIterations` defaults to `25` and cannot exceed `100`. If the condition is still true after that many loops, the step fails with `while exceeded maxIterations`. Nested workflows also stop at depth 8 and refuse a workflow that calls itself.
 
-**Wait** pauses the run until an external system posts a callback:
+**Wait** pauses the run until an external system posts a callback. Optional `timeoutMs` fails the run with `Wait timed out` if no callback arrives in time:
 
 ```json
-{ "id": "hold", "type": "wait" }
+{ "id": "hold", "type": "wait", "timeoutMs": 30000 }
 ```
 
 ```bash
@@ -1771,6 +1775,34 @@ curl -s http://127.0.0.1:43147/api/hooks/fulfill-order \
   -d '{ "orderId": "1001" }'
 ```
 
+A workflow can require webhook authentication. `sharedSecret` compares a header with the configured secret. `hmac` checks `X-Hub-Signature-256` against HMAC-SHA256 of the raw body.
+
+```json
+{
+  "trigger": {
+    "webhook": {
+      "auth": {
+        "type": "sharedSecret",
+        "header": "X-Chainline-Secret",
+        "secret": "${HOOK_SECRET}"
+      }
+    }
+  }
+}
+```
+
+```json
+{
+  "trigger": {
+    "webhook": {
+      "auth": { "type": "hmac", "secret": "${HOOK_SECRET}" }
+    }
+  }
+}
+```
+
+A missing or wrong secret returns HTTP 401. Workflow reads trim the webhook secret.
+
 If the body contains `input`, that object is the run input. Otherwise the whole body is the input. A webhook body can also include `async` and `idempotencyKey`:
 
 ```json
@@ -1929,7 +1961,7 @@ A start request can include `"idempotencyKey": "order-1001"`. A second start wit
 
 Pause and resume are request-body actions. Put `action` in the JSON body.
 
-A run status is `running`, `paused`, `failed`, or `succeeded`. After every successful step the run stores a checkpoint: completed step outputs stay in `context.steps`, and `currentStepId` names the next step. Resume skips steps that already succeeded and continues from the paused or failed step. For serial `forEach`, resume continues from the unfinished item. For parallel `forEach`, resume skips items that already finished. For `parallel`, resume skips children that already succeeded. After compensation, resume reruns steps marked `compensated`.
+A run status is `running`, `paused`, `failed`, `cancelled`, or `succeeded`. After every successful step the run stores a checkpoint: completed step outputs stay in `context.steps`, and `currentStepId` names the next step. Resume skips steps that already succeeded and continues from the paused or failed step. For serial `forEach`, resume continues from the unfinished item. For parallel `forEach`, resume skips items that already finished. For `parallel`, resume skips children that already succeeded. After compensation, resume reruns steps marked `compensated`.
 
 Start a run from the body. Omit `async`, or set it to `false`, to wait for the run to finish. Set `"async": true` when you want the start call to return immediately so another request can pause the run.
 
@@ -2006,7 +2038,16 @@ curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
 | `{ "action": "resume", "runId": "<runId>" }` | `/api/runs` or `/api/workflows/{workflowId}/runs` | Resumes the run named in the body |
 | `{ "action": "resume", "async": true }` | `/api/runs/{runId}` | Resumes and returns immediately |
 | `{ "action": "callback", "payload": { ... } }` | `/api/runs/{runId}` | Stores the callback on a paused `wait` step and resumes |
+| `{ "action": "cancel" }` | `/api/runs/{runId}` | Cancels a running or paused run after the current step |
 | `{ "action": "start", "input": { ... } }` | `/api/workflows/{workflowId}/runs` | If the workflow has `response`, returns that mapped body |
+
+Cancel a running or paused run from the body. The current step is allowed to finish, then the status becomes `cancelled`. A cancelled run cannot be resumed.
+
+```bash
+curl -s http://127.0.0.1:43147/api/runs/<runId> \
+  -H 'Content-Type: application/json' \
+  -d '{ "action": "cancel" }'
+```
 
 The sample workflow `resume-gate` fails while the mock gate is closed. Close the gate, start the workflow, open the gate, then resume from the body. Resume reruns only `passGate`.
 
@@ -2118,11 +2159,11 @@ Start `wait-for-callback` with `"async": true`, then POST `{ "action": "callback
 | GET/PUT/DELETE | `/api/scripts/{id}` | Read, update, or delete a script |
 | GET/POST | `/api/workflows` | List or create workflows |
 | GET/PUT/DELETE | `/api/workflows/{id}` | Read, update, or delete a workflow |
-| POST | `/api/workflows/{id}/runs` | Start, pause, or resume a run from the body. A workflow `response` can replace the body and set the HTTP status |
-| POST | `/api/hooks/{workflowId}` | Start a run from a webhook body. Uses the same `response` mapping |
+| POST | `/api/workflows/{id}/runs` | Start, pause, resume, or cancel a run from the body. A workflow `response` can replace the body and set the HTTP status |
+| POST | `/api/hooks/{workflowId}` | Start a run from a webhook body. Uses the same `response` mapping. Optional webhook auth can require a shared secret or HMAC signature |
 | GET | `/api/runs` | Recent runs |
 | GET | `/api/runs/{id}` | Run state, checkpoints, and step output |
-| POST | `/api/runs` | Pause, resume, or callback a run from the body |
-| POST | `/api/runs/{id}` | Pause, resume, or callback that run from the body |
+| POST | `/api/runs` | Pause, resume, callback, or cancel a run from the body |
+| POST | `/api/runs/{id}` | Pause, resume, callback, or cancel that run from the body |
 | GET | `/api/audit` | Recent audit events |
 | GET | `/api/audit/runs/{runId}` | Audit events for one run |

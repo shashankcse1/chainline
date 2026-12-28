@@ -36,6 +36,7 @@ public class RunEntity {
     private String error;
 
     private Boolean pauseRequested = false;
+    private Boolean cancelRequested = false;
 
     @Column(nullable = false)
     private Instant startedAt;
@@ -128,6 +129,14 @@ public class RunEntity {
 
     public void setPauseRequested(boolean pauseRequested) {
         this.pauseRequested = pauseRequested;
+    }
+
+    public boolean isCancelRequested() {
+        return Boolean.TRUE.equals(cancelRequested);
+    }
+
+    public void setCancelRequested(boolean cancelRequested) {
+        this.cancelRequested = cancelRequested;
     }
 
     public Instant getStartedAt() {

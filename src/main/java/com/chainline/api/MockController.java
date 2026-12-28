@@ -213,8 +213,13 @@ public class MockController {
     @PostMapping("/graphql")
     public ObjectNode graphql(@RequestBody JsonNode body) {
         ObjectNode result = JsonNodeFactory.instance.objectNode();
+        String query = body.path("query").asText("");
+        if (query.contains("fail")) {
+            result.putArray("errors").addObject().put("message", "order missing");
+            return result;
+        }
         ObjectNode data = result.putObject("data");
-        data.put("echo", body.path("query").asText(""));
+        data.put("echo", query);
         return result;
     }
 

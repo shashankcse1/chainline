@@ -120,6 +120,7 @@ public class CatalogService {
         entity.setConfigJson(jsons.write(merged));
         entity.setUpdatedAt(now);
         connections.save(entity);
+        jdbcConnector.evict(id);
         audit.record(create ? "connection.create" : "connection.update", "connection", id, null, Map.of("kind", kind));
         return toConnectionView(entity);
     }
@@ -128,6 +129,7 @@ public class CatalogService {
     public void deleteConnection(String id) {
         requireConnection(id);
         connections.deleteById(id);
+        jdbcConnector.evict(id);
         audit.record("connection.delete", "connection", id, null, Map.of());
     }
 
@@ -136,7 +138,7 @@ public class CatalogService {
         JsonNode config = envSecrets.resolve(jsons.read(entity.getConfigJson()));
         StepResult result = switch (entity.getKind()) {
             case "rest" -> restConnector.test(config);
-            case "mysql", "sqlserver", "snowflake", "h2" -> jdbcConnector.test(entity.getKind(), config);
+            case "mysql", "sqlserver", "snowflake", "h2" -> jdbcConnector.test(entity.getId(), entity.getKind(), config);
             case "ad" -> jndiConnector.test(config);
             case "script" -> StepResult.ok(jsons.toNode(Map.of("ok", true, "runtime", config.path("runtime").asText("bash"))));
             case "file" -> fileConnector.test(config);
@@ -269,7 +271,7 @@ public class CatalogService {
         view.put("name", entity.getName());
         view.put("description", entity.getDescription());
         view.put("enabled", entity.isEnabled());
-        view.set("definition", jsons.read(entity.getDefinitionJson()));
+        view.set("definition", redactor.redactPayload(jsons.read(entity.getDefinitionJson())));
         view.put("createdAt", entity.getCreatedAt().toString());
         view.put("updatedAt", entity.getUpdatedAt().toString());
         return view;

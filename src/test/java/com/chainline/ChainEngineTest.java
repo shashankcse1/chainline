@@ -1219,6 +1219,198 @@ class ChainEngineTest {
     }
 
     @Test
+    void supportsWebhookAuthCancelWaitTimeoutGraphqlErrorsAndJdbcPool() throws Exception {
+        post("/api/connections", """
+                {
+                  "id": "guard-mock",
+                  "name": "Guard mock",
+                  "kind": "rest",
+                  "config": { "baseUrl": "http://127.0.0.1:%d", "auth": { "type": "none" }, "poolSize": 2 }
+                }
+                """.formatted(port));
+        post("/api/connections", """
+                {
+                  "id": "guard-h2",
+                  "name": "Guard H2",
+                  "kind": "h2",
+                  "config": {
+                    "jdbcUrl": "jdbc:h2:mem:guardpool;MODE=MySQL;DB_CLOSE_DELAY=-1",
+                    "username": "sa",
+                    "password": "",
+                    "poolSize": 2
+                  }
+                }
+                """);
+        post("/api/workflows", """
+                {
+                  "id": "hook-secret-chain",
+                  "definition": {
+                    "trigger": {
+                      "webhook": {
+                        "auth": { "type": "sharedSecret", "header": "X-Chainline-Secret", "secret": "hook-secret" }
+                      }
+                    },
+                    "steps": [
+                      { "id": "echo", "type": "map", "value": { "orderId": "{{input.orderId}}" } }
+                    ]
+                  }
+                }
+                """);
+        post("/api/workflows", """
+                {
+                  "id": "hook-hmac-chain",
+                  "definition": {
+                    "trigger": {
+                      "webhook": {
+                        "auth": { "type": "hmac", "secret": "hmac-secret" }
+                      }
+                    },
+                    "steps": [
+                      { "id": "echo", "type": "map", "value": { "ok": true } }
+                    ]
+                  }
+                }
+                """);
+        post("/api/workflows", """
+                {
+                  "id": "cancel-chain",
+                  "definition": {
+                    "steps": [
+                      { "id": "slow", "type": "delay", "delayMs": 400 },
+                      { "id": "after", "type": "map", "value": { "ok": true } }
+                    ]
+                  }
+                }
+                """);
+        post("/api/workflows", """
+                {
+                  "id": "wait-timeout-chain",
+                  "definition": {
+                    "steps": [
+                      { "id": "hold", "type": "wait", "timeoutMs": 80 }
+                    ]
+                  }
+                }
+                """);
+        post("/api/workflows", """
+                {
+                  "id": "graphql-error-chain",
+                  "definition": {
+                    "resilience": { "maxAttempts": 1 },
+                    "steps": [
+                      {
+                        "id": "gql",
+                        "type": "graphql",
+                        "connectionId": "guard-mock",
+                        "path": "/mock/graphql",
+                        "graphql": "query { fail }"
+                      }
+                    ]
+                  }
+                }
+                """);
+        post("/api/workflows", """
+                {
+                  "id": "pool-chain",
+                  "definition": {
+                    "steps": [
+                      {
+                        "id": "ensure",
+                        "type": "h2",
+                        "connectionId": "guard-h2",
+                        "operation": "execute",
+                        "sql": "CREATE TABLE IF NOT EXISTS items (id VARCHAR(20) PRIMARY KEY)"
+                      },
+                      {
+                        "id": "insert",
+                        "type": "h2",
+                        "connectionId": "guard-h2",
+                        "operation": "table",
+                        "table": { "action": "insert", "name": "items", "values": { "id": "1" } }
+                      },
+                      {
+                        "id": "read",
+                        "type": "h2",
+                        "connectionId": "guard-h2",
+                        "operation": "table",
+                        "table": { "action": "select", "name": "items" }
+                      }
+                    ]
+                  }
+                }
+                """);
+
+        ResponseEntity<String> denied = postEntity("/api/hooks/hook-secret-chain", "{ \"orderId\": \"1001\" }");
+        assertEquals(401, denied.getStatusCode().value());
+
+        HttpHeaders secretHeaders = new HttpHeaders();
+        secretHeaders.setContentType(MediaType.APPLICATION_JSON);
+        secretHeaders.set("X-Chainline-Secret", "hook-secret");
+        JsonNode hooked = mapper.readTree(rest.postForEntity(
+                "/api/hooks/hook-secret-chain",
+                new HttpEntity<>("{ \"orderId\": \"1001\" }", secretHeaders),
+                String.class).getBody());
+        assertEquals("succeeded", hooked.path("status").asText(), hooked.toString());
+        assertEquals("1001", hooked.path("context").path("steps").path("echo").path("orderId").asText());
+
+        String hmacBody = "{ \"ok\": true }";
+        ResponseEntity<String> hmacDenied = postEntity("/api/hooks/hook-hmac-chain", hmacBody);
+        assertEquals(401, hmacDenied.getStatusCode().value());
+        HttpHeaders hmacHeaders = new HttpHeaders();
+        hmacHeaders.setContentType(MediaType.APPLICATION_JSON);
+        hmacHeaders.set("X-Hub-Signature-256", "sha256=" + hmacHex("hmac-secret", hmacBody));
+        JsonNode hmacRun = mapper.readTree(rest.postForEntity(
+                "/api/hooks/hook-hmac-chain",
+                new HttpEntity<>(hmacBody, hmacHeaders),
+                String.class).getBody());
+        assertEquals("succeeded", hmacRun.path("status").asText(), hmacRun.toString());
+
+        JsonNode started = post("/api/workflows/cancel-chain/runs", "{ \"action\": \"start\", \"async\": true, \"input\": {} }");
+        JsonNode cancelAck = post("/api/runs/" + started.path("id").asText(), "{ \"action\": \"cancel\" }");
+        assertTrue(cancelAck.path("cancelRequested").asBoolean() || "cancelled".equals(cancelAck.path("status").asText()));
+        JsonNode cancelled = waitForStatus(started.path("id").asText(), "cancelled");
+        assertEquals("cancelled", cancelled.path("status").asText());
+        assertEquals("Run cancelled", cancelled.path("error").asText());
+
+        JsonNode waiting = post("/api/workflows/wait-timeout-chain/runs", "{ \"action\": \"start\", \"async\": true, \"input\": {} }");
+        JsonNode waitFailed = waitForStatus(waiting.path("id").asText(), "failed");
+        assertEquals("Wait timed out", waitFailed.path("error").asText());
+
+        JsonNode graphqlFailed = post("/api/workflows/graphql-error-chain/runs", "{ \"action\": \"start\", \"input\": {} }");
+        assertEquals("failed", graphqlFailed.path("status").asText());
+        assertEquals("GraphQL errors", graphqlFailed.path("error").asText());
+
+        JsonNode pooled = post("/api/workflows/pool-chain/runs", "{ \"action\": \"start\", \"input\": {} }");
+        assertEquals("succeeded", pooled.path("status").asText(), pooled.toString());
+        assertEquals(1, pooled.path("context").path("steps").path("read").path("rowCount").asInt());
+        post("/api/workflows", """
+                {
+                  "id": "pool-read-chain",
+                  "definition": {
+                    "steps": [
+                      {
+                        "id": "read",
+                        "type": "h2",
+                        "connectionId": "guard-h2",
+                        "operation": "table",
+                        "table": { "action": "select", "name": "items" }
+                      }
+                    ]
+                  }
+                }
+                """);
+        JsonNode pooledAgain = post("/api/workflows/pool-read-chain/runs", "{ \"action\": \"start\", \"input\": {} }");
+        assertEquals("succeeded", pooledAgain.path("status").asText(), pooledAgain.toString());
+        assertEquals(1, pooledAgain.path("context").path("steps").path("read").path("rowCount").asInt());
+    }
+
+    private String hmacHex(String secret, String body) throws Exception {
+        javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+        mac.init(new javax.crypto.spec.SecretKeySpec(secret.getBytes(java.nio.charset.StandardCharsets.UTF_8), "HmacSHA256"));
+        return java.util.HexFormat.of().formatHex(mac.doFinal(body.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    }
+
+    @Test
     void auditsStepInputAndOutputAndRedactsSecrets() throws Exception {
         post("/api/connections", """
                 {
@@ -1270,7 +1462,7 @@ class ChainEngineTest {
     }
 
     private JsonNode waitForStatus(String runId, String status) throws Exception {
-        for (int i = 0; i < 40; i++) {
+        for (int i = 0; i < 60; i++) {
             JsonNode run = mapper.readTree(rest.getForObject("/api/runs/" + runId, String.class));
             if (status.equals(run.path("status").asText())) {
                 return run;

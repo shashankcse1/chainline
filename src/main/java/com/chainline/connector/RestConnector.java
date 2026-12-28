@@ -141,6 +141,11 @@ public class RestConnector {
             if (!ok && !step.path("acceptErrorStatus").asBoolean(false)) {
                 return StepResult.fail("HTTP " + status, output);
             }
+            if ("graphql".equalsIgnoreCase(step.path("type").asText())
+                    && !step.path("acceptGraphqlErrors").asBoolean(false)
+                    && hasGraphqlErrors(output.path("body"))) {
+                return StepResult.fail("GraphQL errors", output);
+            }
             return StepResult.ok(output);
         } catch (Exception ex) {
             return StepResult.fail(ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage(), null);
@@ -360,6 +365,11 @@ public class RestConnector {
             }
         }
         return URI.create(uri.toString());
+    }
+
+    private boolean hasGraphqlErrors(JsonNode body) {
+        JsonNode errors = body.path("errors");
+        return errors.isArray() && !errors.isEmpty();
     }
 
     private JsonNode parseBody(String body) {

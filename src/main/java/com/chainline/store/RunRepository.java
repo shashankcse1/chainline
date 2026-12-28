@@ -8,4 +8,6 @@ public interface RunRepository extends JpaRepository<RunEntity, String> {
     Optional<RunEntity> findByIdempotencyKey(String idempotencyKey);
 
     List<RunEntity> findTop100ByOrderByStartedAtDesc();
+
+    List<RunEntity> findByStatus(String status);
 }

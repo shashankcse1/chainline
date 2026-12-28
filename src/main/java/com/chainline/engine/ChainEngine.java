@@ -63,6 +63,7 @@ public class ChainEngine {
     private final SecretRedactor redactor;
     private final ChainlineProperties properties;
     private final EnvSecrets envSecrets;
+    private final WebhookAuth webhookAuth;
     private final ExecutorService executor;
     private final Semaphore workers;
     private final Set<String> activeRuns = ConcurrentHashMap.newKeySet();
@@ -87,7 +88,8 @@ public class ChainEngine {
             AuditService audit,
             SecretRedactor redactor,
             ChainlineProperties properties,
-            EnvSecrets envSecrets) {
+            EnvSecrets envSecrets,
+            WebhookAuth webhookAuth) {
         this.catalog = catalog;
         this.runs = runs;
         this.runSteps = runSteps;
@@ -105,6 +107,7 @@ public class ChainEngine {
         this.redactor = redactor;
         this.properties = properties;
         this.envSecrets = envSecrets;
+        this.webhookAuth = webhookAuth;
         this.executor = Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("chainline-", 0).factory());
         this.workers = new Semaphore(Math.max(1, properties.getThreadPoolSize()));
     }
@@ -122,16 +125,16 @@ public class ChainEngine {
         String action = request.path("action").asText("start").toLowerCase(Locale.ROOT);
         ObjectNode runView = switch (action) {
             case "start" -> start(workflowId, request);
-            case "pause", "resume" -> {
+            case "pause", "resume", "cancel" -> {
                 String runId = request.path("runId").asText(null);
                 if (runId == null || runId.isBlank()) {
                     throw new ApiException(400, "runId is required in the body for " + action);
                 }
                 yield control(request);
             }
-            default -> throw new ApiException(400, "action must be start, pause, or resume");
+            default -> throw new ApiException(400, "action must be start, pause, resume, or cancel");
         };
-        if ("pause".equals(action)) {
+        if ("pause".equals(action) || "cancel".equals(action)) {
             return WorkflowResponse.runView(runView);
         }
         return callerResponse(workflowId, runView);
@@ -151,6 +154,13 @@ public class ChainEngine {
     }
 
     public WorkflowResponse startFromHookResponse(String workflowId, JsonNode body) {
+        return startFromHookResponse(workflowId, body, name -> null, new byte[0]);
+    }
+
+    public WorkflowResponse startFromHookResponse(
+            String workflowId, JsonNode body, WebhookAuth.HeaderLookup headers, byte[] rawBody) {
+        WorkflowEntity workflow = catalog.requireWorkflow(workflowId);
+        webhookAuth.verify(jsons.read(workflow.getDefinitionJson()), headers, rawBody);
         ObjectNode request = jsons.mapper().createObjectNode();
         request.put("action", "start");
         if (body != null && body.has("input")) {
@@ -177,7 +187,8 @@ public class ChainEngine {
             case "pause" -> pause(runId);
             case "resume" -> resume(runId, request);
             case "callback" -> callback(runId, request);
-            default -> throw new ApiException(400, "action must be pause, resume, or callback");
+            case "cancel" -> cancel(runId);
+            default -> throw new ApiException(400, "action must be pause, resume, callback, or cancel");
         };
     }
 
@@ -232,7 +243,7 @@ public class ChainEngine {
 
     public ObjectNode pause(String runId) {
         RunEntity run = requireRun(runId);
-        if ("succeeded".equals(run.getStatus()) || "paused".equals(run.getStatus())) {
+        if ("succeeded".equals(run.getStatus()) || "paused".equals(run.getStatus()) || "cancelled".equals(run.getStatus())) {
             throw new ApiException(409, "Run cannot be paused from status " + run.getStatus());
         }
         if ("failed".equals(run.getStatus())) {
@@ -248,8 +259,41 @@ public class ChainEngine {
         return toRunView(requireRun(runId));
     }
 
+    public ObjectNode cancel(String runId) {
+        RunEntity run = requireRun(runId);
+        if ("succeeded".equals(run.getStatus()) || "failed".equals(run.getStatus()) || "cancelled".equals(run.getStatus())) {
+            throw new ApiException(409, "Run cannot be cancelled from status " + run.getStatus());
+        }
+        run.setCancelRequested(true);
+        if (!activeRuns.contains(runId) || "paused".equals(run.getStatus())) {
+            cancelRun(run, run.getCurrentStepId(), (ObjectNode) jsons.read(run.getContextJson()));
+        } else {
+            runs.save(run);
+            audit.record("run.cancel", "run", run.getId(), run.getId(), Map.of("currentStepId", String.valueOf(run.getCurrentStepId())));
+        }
+        return toRunView(requireRun(runId));
+    }
+
+    public void failTimedOutWaits() {
+        for (RunEntity run : runs.findByStatus("paused")) {
+            JsonNode context = jsons.read(run.getContextJson());
+            long deadlineMs = context.path("wait").path("deadlineMs").asLong(0);
+            if (deadlineMs <= 0 || System.currentTimeMillis() <= deadlineMs) {
+                continue;
+            }
+            if (activeRuns.contains(run.getId())) {
+                continue;
+            }
+            WorkflowEntity workflow = catalog.requireWorkflow(run.getWorkflowId());
+            failRun(run, jsons.read(workflow.getDefinitionJson()), run.getCurrentStepId(), "Wait timed out", new ArrayList<>());
+        }
+    }
+
     public ObjectNode resume(String runId, JsonNode request) {
         RunEntity run = requireRun(runId);
+        if ("cancelled".equals(run.getStatus())) {
+            throw new ApiException(409, "Cancelled runs cannot be resumed");
+        }
         if (!"failed".equals(run.getStatus()) && !"paused".equals(run.getStatus())) {
             throw new ApiException(409, "Only failed or paused runs can be resumed");
         }
@@ -303,6 +347,10 @@ public class ChainEngine {
     }
 
     private void execute(RunEntity run, WorkflowEntity workflow, boolean resume) {
+        if ("cancelled".equals(run.getStatus()) || run.isCancelRequested()) {
+            cancelRun(run, run.getCurrentStepId(), (ObjectNode) jsons.read(run.getContextJson()));
+            return;
+        }
         JsonNode definition = jsons.read(workflow.getDefinitionJson());
         JsonNode steps = definition.path("steps");
         if (countSteps(steps) > properties.getMaxSteps()) {
@@ -326,14 +374,22 @@ public class ChainEngine {
             pauseRun(requireRun(run.getId()), exec.run.getCurrentStepId(), exec.context);
             return;
         }
+        if (parallelWorkflow && outcome == StepOutcome.CANCELLED) {
+            cancelRun(requireRun(run.getId()), exec.run.getCurrentStepId(), exec.context);
+            return;
+        }
         if (parallelWorkflow && outcome == StepOutcome.FAILED) {
             fail(exec, exec.run.getFailedStepId(), exec.run.getError() == null ? "Parallel workflow failed" : exec.run.getError());
             return;
         }
-        if (outcome == StepOutcome.PAUSED || outcome == StepOutcome.FAILED) {
+        if (outcome == StepOutcome.PAUSED || outcome == StepOutcome.FAILED || outcome == StepOutcome.CANCELLED) {
             return;
         }
         run = requireRun(run.getId());
+        if ("cancelled".equals(run.getStatus()) || run.isCancelRequested()) {
+            cancelRun(run, run.getCurrentStepId(), exec.context);
+            return;
+        }
         run.setStatus("succeeded");
         run.setCurrentStepId(null);
         run.setFailedStepId(null);
@@ -363,15 +419,14 @@ public class ChainEngine {
                 restoreOutput(exec, stepId, existing);
                 continue;
             }
-            exec.run = requireRun(exec.run.getId());
-            if (exec.run.isPauseRequested()) {
-                pauseRun(exec.run, storedId, exec.context);
-                return StepOutcome.PAUSED;
+            StepOutcome stopped = stopIfRequested(exec, storedId);
+            if (stopped != null) {
+                return stopped;
             }
             exec.run.setCurrentStepId(storedId);
             saveRun(exec.run);
             StepOutcome outcome = dispatch(exec, step, storedId, stepId, definition);
-            if (outcome == StepOutcome.PAUSED || outcome == StepOutcome.FAILED) {
+            if (outcome == StepOutcome.PAUSED || outcome == StepOutcome.FAILED || outcome == StepOutcome.CANCELLED) {
                 return outcome;
             }
         }
@@ -495,6 +550,11 @@ public class ChainEngine {
             pauseRun(requireRun(exec.run.getId()), storedId, exec.context);
             return StepOutcome.PAUSED;
         }
+        if (combined == StepOutcome.CANCELLED) {
+            saveStep(exec.run.getId(), storedId, "running", 1, step, joined, null, started, Instant.now());
+            cancelRun(requireRun(exec.run.getId()), storedId, exec.context);
+            return StepOutcome.CANCELLED;
+        }
         if (combined == StepOutcome.FAILED) {
             saveStep(exec.run.getId(), storedId, "failed", 1, step, joined, exec.run.getError(), started, Instant.now());
             return fail(exec, storedId, exec.run.getError() == null ? "Parallel step failed" : exec.run.getError());
@@ -521,7 +581,7 @@ public class ChainEngine {
                 return fail(exec, prefix, "Each step requires an id");
             }
             exec.run = requireRun(exec.run.getId());
-            if (exec.run.isPauseRequested()) {
+            if (exec.run.isCancelRequested() || exec.run.isPauseRequested()) {
                 pauseRequested = true;
                 break;
             }
@@ -544,7 +604,8 @@ public class ChainEngine {
             }));
         }
         String error = null;
-        StepOutcome combined = pauseRequested ? StepOutcome.PAUSED : StepOutcome.SUCCEEDED;
+        boolean cancelled = requireRun(exec.run.getId()).isCancelRequested();
+        StepOutcome combined = cancelled ? StepOutcome.CANCELLED : pauseRequested ? StepOutcome.PAUSED : StepOutcome.SUCCEEDED;
         for (Future<ChildResult> future : futures) {
             try {
                 ChildResult result = future.get();
@@ -556,7 +617,9 @@ public class ChainEngine {
                 if (result.outcome == StepOutcome.FAILED) {
                     combined = StepOutcome.FAILED;
                     error = result.error;
-                } else if (result.outcome == StepOutcome.PAUSED && combined != StepOutcome.FAILED) {
+                } else if (result.outcome == StepOutcome.CANCELLED && combined != StepOutcome.FAILED) {
+                    combined = StepOutcome.CANCELLED;
+                } else if (result.outcome == StepOutcome.PAUSED && combined != StepOutcome.FAILED && combined != StepOutcome.CANCELLED) {
                     combined = StepOutcome.PAUSED;
                 }
             } catch (Exception ex) {
@@ -616,6 +679,12 @@ public class ChainEngine {
             throw new ApiException(409, "Callback requires a paused run");
         }
         ObjectNode context = (ObjectNode) jsons.read(run.getContextJson());
+        long deadlineMs = context.path("wait").path("deadlineMs").asLong(0);
+        if (deadlineMs > 0 && System.currentTimeMillis() > deadlineMs) {
+            WorkflowEntity workflow = catalog.requireWorkflow(run.getWorkflowId());
+            failRun(run, jsons.read(workflow.getDefinitionJson()), run.getCurrentStepId(), "Wait timed out", new ArrayList<>());
+            throw new ApiException(409, "Wait timed out");
+        }
         ObjectNode callbacks = context.has("callbacks") && context.get("callbacks").isObject()
                 ? (ObjectNode) context.get("callbacks")
                 : context.putObject("callbacks");
@@ -711,7 +780,7 @@ public class ChainEngine {
             item.put("index", count);
             item.set("steps", branchOutput(exec, inner, "while").path("steps"));
             if (outcome != StepOutcome.SUCCEEDED) {
-                saveStep(exec.run.getId(), storedId, outcome == StepOutcome.PAUSED ? "running" : "failed", 1, step, iterations, exec.run.getError(), started, Instant.now());
+                saveStep(exec.run.getId(), storedId, outcome == StepOutcome.PAUSED || outcome == StepOutcome.CANCELLED ? "running" : "failed", 1, step, iterations, exec.run.getError(), started, Instant.now());
                 return outcome;
             }
             count++;
@@ -729,13 +798,26 @@ public class ChainEngine {
     private StepOutcome runWait(Exec exec, JsonNode step, String storedId, String stepId) {
         JsonNode callback = exec.context.path("callbacks").path(storedId);
         Instant started = Instant.now();
+        long timeoutMs = step.path("timeoutMs").asLong(0);
+        long deadlineMs = exec.context.path("wait").path("deadlineMs").asLong(0);
+        if (deadlineMs > 0 && System.currentTimeMillis() > deadlineMs && (callback.isMissingNode() || callback.isNull())) {
+            return fail(exec, storedId, "Wait timed out");
+        }
         if (!callback.isMissingNode() && !callback.isNull()) {
+            exec.context.remove("wait");
             ObjectNode output = jsons.mapper().createObjectNode();
             output.set("callback", callback);
             return succeedControl(exec, storedId, stepId, step, output, started);
         }
         audit.record("step.start", "step", storedId, exec.run.getId(), stepDetail(step, null, null, 0));
-        saveStep(exec.run.getId(), storedId, "running", 1, step, jsons.mapper().createObjectNode().put("waiting", true), null, started, Instant.now());
+        ObjectNode waiting = jsons.mapper().createObjectNode().put("waiting", true);
+        if (timeoutMs > 0) {
+            ObjectNode wait = exec.context.putObject("wait");
+            wait.put("stepId", storedId);
+            wait.put("deadlineMs", System.currentTimeMillis() + timeoutMs);
+            waiting.put("timeoutMs", timeoutMs);
+        }
+        saveStep(exec.run.getId(), storedId, "running", 1, step, waiting, null, started, Instant.now());
         pauseRun(requireRun(exec.run.getId()), storedId, exec.context);
         return StepOutcome.PAUSED;
     }
@@ -776,7 +858,7 @@ public class ChainEngine {
         audit.record("step.start", "step", storedId, exec.run.getId(), stepDetail(resolved, null, null, 0));
         ConnectionEntity connection = catalog.requireConnection(connectionId);
         JsonNode config = envSecrets.resolve(jsons.read(connection.getConfigJson()));
-        StepResult result = jdbcConnector.executeTransaction(connection.getKind(), config, resolved.path("steps"));
+        StepResult result = jdbcConnector.executeTransaction(connectionId, connection.getKind(), config, resolved.path("steps"));
         if (!result.success()) {
             saveStep(exec.run.getId(), storedId, "failed", 1, resolved, result.output(), result.error(), started, Instant.now());
             return fail(exec, storedId, result.error());
@@ -912,10 +994,9 @@ public class ChainEngine {
         audit.record("step.start", "step", storedId, exec.run.getId(), stepDetail(step, null, null, 0));
         StepResult last = StepResult.fail("Poll did not run", null);
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
-            exec.run = requireRun(exec.run.getId());
-            if (exec.run.isPauseRequested()) {
-                pauseRun(exec.run, storedId, exec.context);
-                return StepOutcome.PAUSED;
+            StepOutcome stopped = stopIfRequested(exec, storedId);
+            if (stopped != null) {
+                return stopped;
             }
             JsonNode resolved = templates.resolve(step, exec.context);
             last = runResolvedStep(exec.run, definition, resolved, exec.context, storedId + ".attempt" + attempt);
@@ -971,11 +1052,10 @@ public class ChainEngine {
         JsonNode previousIndex = exec.context.get("index");
         try {
             for (int index = startIndex; index < items.size(); index++) {
-                exec.run = requireRun(exec.run.getId());
-                if (exec.run.isPauseRequested()) {
+                StepOutcome stopped = stopIfRequested(exec, storedId);
+                if (stopped != null) {
                     saveStep(exec.run.getId(), storedId, "running", 1, foreachStep, output, null, started, Instant.now());
-                    pauseRun(exec.run, storedId, exec.context);
-                    return StepOutcome.PAUSED;
+                    return stopped;
                 }
                 JsonNode item = items.get(index);
                 exec.context.set("item", item);
@@ -1000,7 +1080,7 @@ public class ChainEngine {
                     saveIteration(results, index, iteration);
                     output.put("completed", index);
                     output.put("count", items.size());
-                    saveStep(exec.run.getId(), storedId, outcome == StepOutcome.PAUSED ? "running" : "failed", 1, foreachStep, output,
+                    saveStep(exec.run.getId(), storedId, outcome == StepOutcome.PAUSED || outcome == StepOutcome.CANCELLED ? "running" : "failed", 1, foreachStep, output,
                             outcome == StepOutcome.FAILED ? exec.run.getError() : null, started, Instant.now());
                     exec.stepOutputs().set(stepId, output);
                     return outcome;
@@ -1044,7 +1124,7 @@ public class ChainEngine {
                 continue;
             }
             exec.run = requireRun(exec.run.getId());
-            if (exec.run.isPauseRequested()) {
+            if (exec.run.isCancelRequested() || exec.run.isPauseRequested()) {
                 pauseRequested = true;
                 break;
             }
@@ -1080,7 +1160,8 @@ public class ChainEngine {
             }));
         }
         String error = null;
-        StepOutcome combined = pauseRequested ? StepOutcome.PAUSED : StepOutcome.SUCCEEDED;
+        boolean cancelled = requireRun(exec.run.getId()).isCancelRequested();
+        StepOutcome combined = cancelled ? StepOutcome.CANCELLED : pauseRequested ? StepOutcome.PAUSED : StepOutcome.SUCCEEDED;
         for (Future<IterationResult> future : futures) {
             try {
                 IterationResult result = future.get();
@@ -1088,7 +1169,9 @@ public class ChainEngine {
                 if (result.outcome == StepOutcome.FAILED) {
                     combined = StepOutcome.FAILED;
                     error = result.error;
-                } else if (result.outcome == StepOutcome.PAUSED && combined != StepOutcome.FAILED) {
+                } else if (result.outcome == StepOutcome.CANCELLED && combined != StepOutcome.FAILED) {
+                    combined = StepOutcome.CANCELLED;
+                } else if (result.outcome == StepOutcome.PAUSED && combined != StepOutcome.FAILED && combined != StepOutcome.CANCELLED) {
                     combined = StepOutcome.PAUSED;
                 }
             } catch (Exception ex) {
@@ -1110,6 +1193,11 @@ public class ChainEngine {
             saveStep(exec.run.getId(), storedId, "running", 1, foreachStep, output, null, started, Instant.now());
             pauseRun(requireRun(exec.run.getId()), storedId, exec.context);
             return StepOutcome.PAUSED;
+        }
+        if (combined == StepOutcome.CANCELLED) {
+            saveStep(exec.run.getId(), storedId, "running", 1, foreachStep, output, null, started, Instant.now());
+            cancelRun(requireRun(exec.run.getId()), storedId, exec.context);
+            return StepOutcome.CANCELLED;
         }
         if (combined == StepOutcome.FAILED) {
             saveStep(exec.run.getId(), storedId, "failed", 1, foreachStep, output, error, started, Instant.now());
@@ -1222,7 +1310,7 @@ public class ChainEngine {
             if (!type.isBlank() && !"database".equals(type) && !type.equals(connection.getKind())) {
                 return StepResult.fail("Step type " + type + " does not match connection kind " + connection.getKind(), null);
             }
-            return jdbcConnector.execute(connection.getKind(), config, step);
+            return jdbcConnector.execute(connection.getId(), connection.getKind(), config, step);
         }
         if (JNDI_KINDS.contains(type) || "ad".equals(connection.getKind())) {
             if (!"ad".equals(connection.getKind())) {
@@ -1377,6 +1465,11 @@ public class ChainEngine {
 
     private void pauseRun(RunEntity run, String stepId, ObjectNode context) {
         synchronized (persistLock) {
+            RunEntity latest = runs.findById(run.getId()).orElse(run);
+            if ("cancelled".equals(latest.getStatus()) || latest.isCancelRequested()) {
+                cancelRun(latest, stepId, context);
+                return;
+            }
             run.setStatus("paused");
             run.setPauseRequested(false);
             run.setCurrentStepId(stepId);
@@ -1387,10 +1480,46 @@ public class ChainEngine {
         audit.record("run.paused", "run", run.getId(), run.getId(), Map.of("stepId", String.valueOf(stepId)));
     }
 
+    private StepOutcome stopIfRequested(Exec exec, String storedId) {
+        exec.run = requireRun(exec.run.getId());
+        if (exec.run.isCancelRequested()) {
+            cancelRun(exec.run, storedId, exec.context);
+            return StepOutcome.CANCELLED;
+        }
+        if (exec.run.isPauseRequested()) {
+            pauseRun(exec.run, storedId, exec.context);
+            return StepOutcome.PAUSED;
+        }
+        return null;
+    }
+
+    private void cancelRun(RunEntity run, String stepId, ObjectNode context) {
+        synchronized (persistLock) {
+            run.setStatus("cancelled");
+            run.setCancelRequested(false);
+            run.setPauseRequested(false);
+            run.setCurrentStepId(stepId);
+            if (context != null) {
+                run.setContextJson(jsons.write(context));
+            }
+            run.setError("Run cancelled");
+            run.setFinishedAt(Instant.now());
+            runs.save(run);
+        }
+        audit.record("run.cancelled", "run", run.getId(), run.getId(), Map.of("stepId", String.valueOf(stepId)));
+    }
+
     private void saveRun(RunEntity run) {
         synchronized (persistLock) {
             RunEntity latest = runs.findById(run.getId()).orElse(run);
+            if ("cancelled".equals(latest.getStatus())) {
+                run.setStatus("cancelled");
+                run.setCancelRequested(false);
+                run.setError(latest.getError());
+                run.setFinishedAt(latest.getFinishedAt());
+            }
             run.setPauseRequested(latest.isPauseRequested());
+            run.setCancelRequested(latest.isCancelRequested() || run.isCancelRequested());
             runs.save(run);
         }
     }
@@ -1452,6 +1581,7 @@ public class ChainEngine {
         view.put("failedStepId", run.getFailedStepId());
         view.put("attempt", run.getAttempt());
         view.put("pauseRequested", run.isPauseRequested());
+        view.put("cancelRequested", run.isCancelRequested());
         view.put("idempotencyKey", run.getIdempotencyKey());
         view.put("error", run.getError());
         view.put("startedAt", run.getStartedAt() == null ? null : run.getStartedAt().toString());
@@ -1556,6 +1686,7 @@ public class ChainEngine {
                 latest.setContextJson(jsons.write(exec.context));
             }
             latest.setPauseRequested(latest.isPauseRequested() || exec.run.isPauseRequested());
+            latest.setCancelRequested(latest.isCancelRequested() || exec.run.isCancelRequested());
             if (exec.run.getCurrentStepId() != null) {
                 latest.setCurrentStepId(exec.run.getCurrentStepId());
             }
@@ -1783,7 +1914,7 @@ public class ChainEngine {
         }
     }
 
-    private enum StepOutcome { SUCCEEDED, SKIPPED, PAUSED, FAILED }
+    private enum StepOutcome { SUCCEEDED, SKIPPED, PAUSED, FAILED, CANCELLED }
 
     private static final class Exec {
         private RunEntity run;
