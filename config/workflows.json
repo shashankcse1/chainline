@@ -643,5 +643,102 @@
         }
       ]
     }
+  },
+  {
+    "id": "serial-and-parallel",
+    "name": "Serial and parallel",
+    "description": "Runs a serial lookup chain, then two slow calls on separate threads, then a parallel forEach.",
+    "definition": {
+      "resilience": { "maxAttempts": 1 },
+      "steps": [
+        {
+          "id": "prepare",
+          "type": "serial",
+          "steps": [
+            {
+              "id": "fetchOrder",
+              "type": "rest",
+              "connectionId": "local-mock",
+              "method": "GET",
+              "path": "/mock/orders/{{input.orderId}}"
+            },
+            {
+              "id": "fetchCustomer",
+              "type": "rest",
+              "connectionId": "local-mock",
+              "method": "GET",
+              "path": "/mock/customers/{{steps.fetchOrder.body.customerId}}"
+            }
+          ]
+        },
+        {
+          "id": "slowPair",
+          "type": "parallel",
+          "maxConcurrency": 2,
+          "steps": [
+            {
+              "id": "slowA",
+              "type": "rest",
+              "connectionId": "local-mock",
+              "method": "GET",
+              "path": "/mock/slow"
+            },
+            {
+              "id": "slowB",
+              "type": "rest",
+              "connectionId": "local-mock",
+              "method": "GET",
+              "path": "/mock/slow"
+            }
+          ]
+        },
+        {
+          "id": "notifyEach",
+          "forEach": "{{input.people}}",
+          "as": "person",
+          "mode": "parallel",
+          "maxConcurrency": 2,
+          "steps": [
+            {
+              "id": "notify",
+              "type": "rest",
+              "connectionId": "local-mock",
+              "method": "POST",
+              "path": "/mock/shipments",
+              "body": {
+                "orderId": "{{person.id}}",
+                "customerEmail": "{{steps.prepare.steps.fetchCustomer.body.email}}"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "workflow-parallel",
+    "name": "Workflow parallel",
+    "description": "Runs the top-level steps together because definition.mode is parallel.",
+    "definition": {
+      "mode": "parallel",
+      "maxConcurrency": 2,
+      "resilience": { "maxAttempts": 1 },
+      "steps": [
+        {
+          "id": "fetchOrder",
+          "type": "rest",
+          "connectionId": "local-mock",
+          "method": "GET",
+          "path": "/mock/orders/{{input.orderId}}"
+        },
+        {
+          "id": "fetchCustomer",
+          "type": "rest",
+          "connectionId": "local-mock",
+          "method": "GET",
+          "path": "/mock/customers/c-9"
+        }
+      ]
+    }
   }
 ]

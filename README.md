@@ -16,6 +16,7 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - [Control flow](#control-flow)
 - [If / else](#if--else)
 - [Switch](#switch)
+- [Serial and parallel](#serial-and-parallel)
 - [Data handling](#data-handling)
 - [Inbound triggers](#inbound-triggers)
 - [Caller response](#caller-response)
@@ -37,7 +38,8 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - Saved bash or PowerShell scripts, with step arguments passed as JSON on stdin
 - Sequential chaining of any combination of those step types
 - Control flow: `if`/`else` and `switch` steps, including branches inside a workflow and on the caller response
-- Parallel calls with join, sub-workflows, nested `forEach`, and compensation
+- Serial groups, parallel joins on worker threads, parallel `forEach`, and workflow-level `mode`
+- Sub-workflows, nested `forEach`, and compensation
 - Template mapping such as `{{input.orderId}}`, `{{steps.fetchOrder.body.customerId}}`, and `{{steps.search.body.0.id}}`
 - Config-only `map` steps, `assert` rules, REST or database pagination, and poll-until
 - Array responses and nested `forEach` over arrays
@@ -76,6 +78,7 @@ Useful service settings in `application.yml`:
 | `chainline.default-max-attempts` | `3` | Default retry count |
 | `chainline.default-backoff-ms` | `400` | Default retry backoff |
 | `chainline.scheduler-enabled` | `true` | Turns schedule triggers on or off |
+| `chainline.thread-pool-size` | `32` | Maximum connector calls that can run at the same time |
 
 ## Configuration model
 
@@ -100,9 +103,9 @@ A workflow definition looks like this:
 }
 ```
 
-Optional definition fields: `resilience`, `trigger`, `compensate`, and `response`.
+Optional definition fields: `mode`, `maxConcurrency`, `resilience`, `trigger`, `compensate`, and `response`. `mode` is `serial` by default. `"mode": "parallel"` runs the top-level steps together.
 
-Every step needs an `id`. Connector steps also need `type` and `connectionId`. An `if`/`else` step can use `"type": "if"` or just `if` / `then` / `else`. A `switch` step can use `"type": "switch"` or just `switch` / `cases` / `default`. Other control-flow and data steps use `type` values such as `parallel`, `workflow`, `map`, `paginate`, and `poll`. A `forEach` step needs `forEach` and nested `steps`.
+Every step needs an `id`. Connector steps also need `type` and `connectionId`. An `if`/`else` step can use `"type": "if"` or just `if` / `then` / `else`. A `switch` step can use `"type": "switch"` or just `switch` / `cases` / `default`. Other control-flow and data steps use `type` values such as `serial`, `parallel`, `workflow`, `map`, `paginate`, and `poll`. A `forEach` step needs `forEach` and nested `steps`. A `forEach` step can also set `"mode": "parallel"`.
 
 ## Chaining and templates
 
@@ -197,7 +200,7 @@ An Active Directory search stores `entries`, `count`, and `first`.
 
 A `forEach` step stores `count`, `completed`, and `results`.
 
-An `if` step stores `branch` (`then` or `else`) and `steps`. A `switch` step also stores `on`. A `parallel` step stores one object keyed by child step id. A `map` step stores the resolved `value`. A `paginate` step stores `pages`, `count`, and `items`. A `poll` step stores the last call output plus `attempts`. A `workflow` step stores `workflowId`, mapped `input`, and child `steps`.
+An `if` step stores `branch` (`then` or `else`) and `steps`. A `switch` step also stores `on`. A `serial` step stores `mode` and `steps`. A `parallel` step stores `mode` plus one field per child step id. A `map` step stores the resolved `value`. A `paginate` step stores `pages`, `count`, and `items`. A `poll` step stores the last call output plus `attempts`. A `workflow` step stores `workflowId`, mapped `input`, and child `steps`. A `forEach` step also stores `mode`.
 
 ### Example chain
 
@@ -415,12 +418,13 @@ The sample `orders-mysql` connection uses `${ORDERS_MYSQL_PASSWORD}`. Export tha
 | `script` | `connectionId`, `scriptId` | bash or PowerShell |
 | `if` | `if` or `when`, plus `then` / `else` | Choose one branch |
 | `switch` | `switch` or `on`, `cases`, optional `default` | Choose one case |
-| `parallel` | nested `steps` | Run independent children, then join |
+| `serial` | nested `steps` | Run children one after another as one group |
+| `parallel` | nested `steps` | Run independent children on worker threads, then join |
 | `workflow` | `workflowId` | Run another workflow as one step |
 | `map` | `value` | Reshape JSON from templates |
 | `paginate` | `connectionId`, `items`, `next` | Follow pages until done |
 | `poll` | `connectionId`, `until` | Repeat a call until a condition matches |
-| `forEach` | `forEach` and nested `steps` | Run inner steps once per array item |
+| `forEach` | `forEach` and nested `steps` | Run inner steps once per array item, serial by default |
 
 Common step fields: `id`, `type`, `connectionId`, `when`, `timeoutMs`, `failOnEmpty`, `assert`, `compensate`, `continueOnError`, and `resilience`.
 
@@ -924,35 +928,6 @@ curl -s http://127.0.0.1:43147/api/workflows/branch-and-switch/runs \
   -d '{ "action": "start", "input": { "q": "riley.chen", "status": "open" } }'
 ```
 
-### Parallel calls
-
-```json
-{
-  "id": "lookups",
-  "type": "parallel",
-  "steps": [
-    {
-      "id": "fetchOrder",
-      "type": "rest",
-      "connectionId": "local-mock",
-      "method": "GET",
-      "path": "/mock/orders/{{input.orderId}}"
-    },
-    {
-      "id": "fetchCustomer",
-      "type": "rest",
-      "connectionId": "local-mock",
-      "method": "GET",
-      "path": "/mock/customers/c-9"
-    }
-  ]
-}
-```
-
-Independent child steps run together. The next step waits for the join. Child steps should not depend on each other's output. After the join, a later step can read `{{steps.lookups.fetchOrder.body.id}}` or `{{steps.fetchCustomer.body.email}}`.
-
-If any child fails, the parallel step fails. Resume reruns children that did not succeed and skips children that already succeeded.
-
 ### Sub-workflows
 
 ```json
@@ -1031,6 +1006,195 @@ The sample `compensate-shipment` creates a shipment, fails on `/mock/erp`, then 
 
 ```bash
 curl -s http://127.0.0.1:43147/api/workflows/compensate-shipment/runs \
+  -H 'Content-Type: application/json' \
+  -d '{ "action": "start", "input": { "orderId": "1001" } }'
+```
+
+## Serial and parallel
+
+A workflow `steps` list is serial by default: each step waits for the previous step. Use an explicit `serial` group when a branch of a parallel join itself needs more than one call. Use `parallel` when independent calls can run on separate worker threads.
+
+Chainline runs those parallel children on Java virtual threads. `maxConcurrency` or `threads` limits how many children of that step run at once. `chainline.thread-pool-size` limits how many connector calls the service runs at the same time.
+
+### Serial group
+
+```json
+{
+  "id": "prepare",
+  "type": "serial",
+  "steps": [
+    {
+      "id": "fetchOrder",
+      "type": "rest",
+      "connectionId": "local-mock",
+      "method": "GET",
+      "path": "/mock/orders/{{input.orderId}}"
+    },
+    {
+      "id": "fetchCustomer",
+      "type": "rest",
+      "connectionId": "local-mock",
+      "method": "GET",
+      "path": "/mock/customers/{{steps.fetchOrder.body.customerId}}"
+    }
+  ]
+}
+```
+
+`sequence` and `sequential` are aliases for `serial`. The group stores:
+
+```json
+{
+  "mode": "serial",
+  "steps": {
+    "fetchOrder": { "body": { "customerId": "c-9" } },
+    "fetchCustomer": { "body": { "email": "riley.chen@examplecorp.com" } }
+  }
+}
+```
+
+Later steps can read `{{steps.prepare.steps.fetchCustomer.body.email}}` or `{{steps.fetchCustomer.body.email}}`. Inner runs are stored as `prepare.fetchOrder`.
+
+### Parallel calls
+
+```json
+{
+  "id": "lookups",
+  "type": "parallel",
+  "maxConcurrency": 2,
+  "steps": [
+    {
+      "id": "fetchOrder",
+      "type": "rest",
+      "connectionId": "local-mock",
+      "method": "GET",
+      "path": "/mock/orders/{{input.orderId}}"
+    },
+    {
+      "id": "fetchCustomer",
+      "type": "rest",
+      "connectionId": "local-mock",
+      "method": "GET",
+      "path": "/mock/customers/c-9"
+    }
+  ]
+}
+```
+
+Independent child steps run together on worker threads. The next step waits for the join. Child steps should not depend on each other's output. After the join, a later step can read `{{steps.lookups.fetchOrder.body.id}}` or `{{steps.fetchCustomer.body.email}}`.
+
+A parallel child can itself be a `serial` group, an `if`, a `switch`, or another nested step. Give every child a unique `id`.
+
+If any child fails, the parallel step fails after the other children finish. Resume reruns children that did not succeed and skips children that already succeeded.
+
+### Mixed serial and parallel
+
+A common case is two serial chains that run at the same time:
+
+```json
+{
+  "id": "branches",
+  "type": "parallel",
+  "maxConcurrency": 2,
+  "steps": [
+    {
+      "id": "orderPath",
+      "type": "serial",
+      "steps": [
+        {
+          "id": "fetchOrder",
+          "type": "rest",
+          "connectionId": "local-mock",
+          "method": "GET",
+          "path": "/mock/orders/{{input.orderId}}"
+        }
+      ]
+    },
+    {
+      "id": "customerPath",
+      "type": "serial",
+      "steps": [
+        {
+          "id": "fetchCustomer",
+          "type": "rest",
+          "connectionId": "local-mock",
+          "method": "GET",
+          "path": "/mock/customers/c-9"
+        }
+      ]
+    }
+  ]
+}
+```
+
+The join waits for both serial chains. A later step can read `{{steps.branches.orderPath.steps.fetchOrder.body.id}}`.
+
+### Parallel forEach
+
+`forEach` is serial by default. Set `"mode": "parallel"` to process array items on worker threads:
+
+```json
+{
+  "id": "notifyEach",
+  "forEach": "{{input.people}}",
+  "as": "person",
+  "mode": "parallel",
+  "maxConcurrency": 4,
+  "steps": [
+    {
+      "id": "notify",
+      "type": "rest",
+      "connectionId": "local-mock",
+      "method": "POST",
+      "path": "/mock/shipments",
+      "body": { "orderId": "{{person.id}}" }
+    }
+  ]
+}
+```
+
+Each item gets its own `item`, `index`, and `as` alias. Results stay in input order under `results`. Resume skips items whose inner steps already succeeded.
+
+### Workflow-level parallel mode
+
+```json
+{
+  "id": "workflow-parallel",
+  "definition": {
+    "mode": "parallel",
+    "maxConcurrency": 2,
+    "steps": [
+      {
+        "id": "fetchOrder",
+        "type": "rest",
+        "connectionId": "local-mock",
+        "method": "GET",
+        "path": "/mock/orders/{{input.orderId}}"
+      },
+      {
+        "id": "fetchCustomer",
+        "type": "rest",
+        "connectionId": "local-mock",
+        "method": "GET",
+        "path": "/mock/customers/c-9"
+      }
+    ]
+  }
+}
+```
+
+Use this only when the top-level steps do not read each other's output. The default remains `"mode": "serial"`.
+
+The samples `serial-and-parallel`, `workflow-parallel`, and `parallel-lookups` show these cases:
+
+```bash
+curl -s http://127.0.0.1:43147/api/workflows/serial-and-parallel/runs \
+  -H 'Content-Type: application/json' \
+  -d '{ "action": "start", "input": { "orderId": "1001", "people": [ { "id": "p-1" }, { "id": "p-2" } ] } }'
+```
+
+```bash
+curl -s http://127.0.0.1:43147/api/workflows/workflow-parallel/runs \
   -H 'Content-Type: application/json' \
   -d '{ "action": "start", "input": { "orderId": "1001" } }'
 ```
@@ -1329,7 +1493,7 @@ A start request can include `"idempotencyKey": "order-1001"`. A second start wit
 
 Pause and resume are request-body actions. Put `action` in the JSON body.
 
-A run status is `running`, `paused`, `failed`, or `succeeded`. After every successful step the run stores a checkpoint: completed step outputs stay in `context.steps`, and `currentStepId` names the next step. Resume skips steps that already succeeded and continues from the paused or failed step. For `forEach`, resume continues from the unfinished item. For `parallel`, resume skips children that already succeeded. After compensation, resume reruns steps marked `compensated`.
+A run status is `running`, `paused`, `failed`, or `succeeded`. After every successful step the run stores a checkpoint: completed step outputs stay in `context.steps`, and `currentStepId` names the next step. Resume skips steps that already succeeded and continues from the paused or failed step. For serial `forEach`, resume continues from the unfinished item. For parallel `forEach`, resume skips items that already finished. For `parallel`, resume skips children that already succeeded. After compensation, resume reruns steps marked `compensated`.
 
 Start a run from the body. Omit `async`, or set it to `false`, to wait for the run to finish. Set `"async": true` when you want the start call to return immediately so another request can pause the run.
 
@@ -1448,6 +1612,8 @@ The engine still keeps the full checkpoint internally so pause and resume can co
 | `switch-route` | `switch` on `input.status`, with a switched caller response | Built-in mocks |
 | `branch-and-switch` | `if`/`else` and `switch` | Built-in mocks |
 | `parallel-lookups` | Parallel REST lookups, join, and `map` | Built-in mocks |
+| `serial-and-parallel` | Serial group, multithreaded parallel join, and parallel `forEach` | Built-in mocks |
+| `workflow-parallel` | Top-level steps run together with `mode: parallel` | Built-in mocks |
 | `page-and-poll` | Pagination and poll-until | Built-in mocks |
 | `nested-notify` | Nested `forEach` and a sub-workflow | Built-in mocks |
 | `compensate-shipment` | Undo a shipment after a later ERP failure | Built-in mocks |

@@ -33,6 +33,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import jakarta.annotation.PreDestroy;
 import org.springframework.stereotype.Service;
 
 @Service
@@ -54,9 +56,11 @@ public class ChainEngine {
     private final SecretRedactor redactor;
     private final ChainlineProperties properties;
     private final EnvSecrets envSecrets;
-    private final ExecutorService executor = Executors.newCachedThreadPool();
+    private final ExecutorService executor;
+    private final Semaphore workers;
     private final Set<String> activeRuns = ConcurrentHashMap.newKeySet();
     private final Object persistLock = new Object();
+    private final Object failLock = new Object();
     private final ThreadLocal<Boolean> compensating = ThreadLocal.withInitial(() -> false);
 
     public ChainEngine(
@@ -88,6 +92,13 @@ public class ChainEngine {
         this.redactor = redactor;
         this.properties = properties;
         this.envSecrets = envSecrets;
+        this.executor = Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("chainline-", 0).factory());
+        this.workers = new Semaphore(Math.max(1, properties.getThreadPoolSize()));
+    }
+
+    @PreDestroy
+    void shutdownWorkers() {
+        executor.shutdownNow();
     }
 
     public ObjectNode handleWorkflowRun(String workflowId, JsonNode request) {
@@ -285,7 +296,18 @@ public class ChainEngine {
             context.set("steps", jsons.mapper().createObjectNode());
         }
         Exec exec = new Exec(run, workflow.getId(), definition, context, resume);
-        StepOutcome outcome = runSteps(exec, steps, "", definition);
+        boolean parallelWorkflow = "parallel".equalsIgnoreCase(definition.path("mode").asText("serial"));
+        StepOutcome outcome = parallelWorkflow
+                ? runParallelChildren(exec, steps, "", definition, maxConcurrency(definition, steps.size()), null)
+                : runSteps(exec, steps, "", definition);
+        if (parallelWorkflow && outcome == StepOutcome.PAUSED) {
+            pauseRun(requireRun(run.getId()), exec.run.getCurrentStepId(), exec.context);
+            return;
+        }
+        if (parallelWorkflow && outcome == StepOutcome.FAILED) {
+            fail(exec, exec.run.getFailedStepId(), exec.run.getError() == null ? "Parallel workflow failed" : exec.run.getError());
+            return;
+        }
         if (outcome == StepOutcome.PAUSED || outcome == StepOutcome.FAILED) {
             return;
         }
@@ -341,6 +363,7 @@ public class ChainEngine {
             case "if" -> runIf(exec, step, storedId, stepId, definition);
             case "switch" -> runSwitch(exec, step, storedId, stepId, definition);
             case "parallel" -> runParallel(exec, step, storedId, stepId, definition);
+            case "serial" -> runSerial(exec, step, storedId, stepId, definition);
             case "workflow" -> runSubflow(exec, step, storedId, stepId);
             case "map" -> runMap(exec, step, storedId, stepId);
             case "paginate" -> runPaginate(exec, step, storedId, stepId, definition);
@@ -406,6 +429,26 @@ public class ChainEngine {
         return succeedControl(exec, storedId, stepId, step, output, started);
     }
 
+    private StepOutcome runSerial(Exec exec, JsonNode step, String storedId, String stepId, JsonNode definition) {
+        JsonNode children = step.path("steps");
+        if (!children.isArray() || children.isEmpty()) {
+            return fail(exec, storedId, "serial requires a non-empty steps array");
+        }
+        Instant started = Instant.now();
+        audit.record("step.start", "step", storedId, exec.run.getId(), stepDetail(step, null, null, 0));
+        StepOutcome outcome = runSteps(exec, children, storedId, definition);
+        ObjectNode output = serialOutput(exec, children);
+        if (outcome == StepOutcome.PAUSED) {
+            saveStep(exec.run.getId(), storedId, "running", 1, step, output, null, started, Instant.now());
+            return outcome;
+        }
+        if (outcome == StepOutcome.FAILED) {
+            saveStep(exec.run.getId(), storedId, "failed", 1, step, output, exec.run.getError(), started, Instant.now());
+            return outcome;
+        }
+        return succeedControl(exec, storedId, stepId, step, output, started);
+    }
+
     private StepOutcome runParallel(Exec exec, JsonNode step, String storedId, String stepId, JsonNode definition) {
         JsonNode children = step.path("steps");
         if (!children.isArray() || children.isEmpty()) {
@@ -413,27 +456,72 @@ public class ChainEngine {
         }
         Instant started = Instant.now();
         audit.record("step.start", "step", storedId, exec.run.getId(), stepDetail(step, null, null, 0));
+        ObjectNode joined = jsons.mapper().createObjectNode();
+        joined.put("mode", "parallel");
+        StepOutcome combined = runParallelChildren(exec, children, storedId, definition, maxConcurrency(step, children.size()), joined);
+        if (combined == StepOutcome.PAUSED) {
+            saveStep(exec.run.getId(), storedId, "running", 1, step, joined, null, started, Instant.now());
+            pauseRun(requireRun(exec.run.getId()), storedId, exec.context);
+            return StepOutcome.PAUSED;
+        }
+        if (combined == StepOutcome.FAILED) {
+            saveStep(exec.run.getId(), storedId, "failed", 1, step, joined, exec.run.getError(), started, Instant.now());
+            return fail(exec, storedId, exec.run.getError() == null ? "Parallel step failed" : exec.run.getError());
+        }
+        return succeedControl(exec, storedId, stepId, step, joined, started);
+    }
+
+    private StepOutcome runParallelChildren(
+            Exec exec,
+            JsonNode children,
+            String prefix,
+            JsonNode definition,
+            int maxConcurrency,
+            ObjectNode joined) {
+        if (children == null || !children.isArray() || children.isEmpty()) {
+            return fail(exec, prefix, "parallel requires a non-empty steps array");
+        }
+        Semaphore limit = new Semaphore(Math.max(1, maxConcurrency));
         List<Future<ChildResult>> futures = new ArrayList<>();
+        boolean pauseRequested = false;
         for (JsonNode child : children) {
+            String childId = child.path("id").asText(null);
+            if (childId == null || childId.isBlank()) {
+                return fail(exec, prefix, "Each step requires an id");
+            }
+            exec.run = requireRun(exec.run.getId());
+            if (exec.run.isPauseRequested()) {
+                pauseRequested = true;
+                break;
+            }
             ObjectNode childContext = exec.context.deepCopy();
             futures.add(executor.submit(() -> {
-                Exec childExec = new Exec(requireRun(exec.run.getId()), exec.workflowId, definition, childContext, exec.resume);
-                childExec.compensations = exec.compensations;
-                childExec.workflowStack.addAll(exec.workflowStack);
-                String childId = child.path("id").asText();
-                StepOutcome outcome = runSteps(childExec, jsons.mapper().createArrayNode().add(child), storedId, definition);
-                JsonNode output = childContext.path("steps").path(childId);
-                return new ChildResult(childId, outcome, output, childExec.run.getError(), childContext);
+                limit.acquireUninterruptibly();
+                try {
+                    Exec childExec = new Exec(requireRun(exec.run.getId()), exec.workflowId, definition, childContext, exec.resume);
+                    childExec.joinChild = true;
+                    childContext.path("steps").fieldNames().forEachRemaining(childExec.baselineSteps::add);
+                    childExec.compensations = exec.compensations;
+                    childExec.workflowStack.clear();
+                    childExec.workflowStack.addAll(exec.workflowStack);
+                    StepOutcome outcome = runSteps(childExec, jsons.mapper().createArrayNode().add(child), prefix, definition);
+                    JsonNode output = childContext.path("steps").path(childId);
+                    return new ChildResult(childId, outcome, output, childExec.run.getError(), childContext);
+                } finally {
+                    limit.release();
+                }
             }));
         }
-        ObjectNode joined = jsons.mapper().createObjectNode();
         String error = null;
-        StepOutcome combined = StepOutcome.SUCCEEDED;
+        StepOutcome combined = pauseRequested ? StepOutcome.PAUSED : StepOutcome.SUCCEEDED;
         for (Future<ChildResult> future : futures) {
             try {
                 ChildResult result = future.get();
-                joined.set(result.stepId, result.output == null ? jsons.mapper().nullNode() : result.output);
-                exec.stepOutputs().set(result.stepId, result.output == null ? jsons.mapper().nullNode() : result.output);
+                JsonNode output = result.output == null ? jsons.mapper().nullNode() : result.output;
+                if (joined != null) {
+                    joined.set(result.stepId, output);
+                }
+                mergeChildOutputs(exec, result);
                 if (result.outcome == StepOutcome.FAILED) {
                     combined = StepOutcome.FAILED;
                     error = result.error;
@@ -446,16 +534,12 @@ public class ChainEngine {
             }
         }
         exec.context.set("steps", exec.stepOutputs());
-        if (combined == StepOutcome.PAUSED) {
-            saveStep(exec.run.getId(), storedId, "running", 1, step, joined, null, started, Instant.now());
-            pauseRun(requireRun(exec.run.getId()), storedId, exec.context);
-            return StepOutcome.PAUSED;
-        }
         if (combined == StepOutcome.FAILED) {
-            saveStep(exec.run.getId(), storedId, "failed", 1, step, joined, error, started, Instant.now());
-            return fail(exec, storedId, error == null ? "Parallel step failed" : error);
+            exec.run = requireRun(exec.run.getId());
+            exec.run.setError(error);
+            saveContext(exec);
         }
-        return succeedControl(exec, storedId, stepId, step, joined, started);
+        return combined;
     }
 
     private StepOutcome runSubflow(Exec exec, JsonNode step, String storedId, String stepId) {
@@ -620,9 +704,14 @@ public class ChainEngine {
         String alias = step.path("as").asText("item");
         ObjectNode output = existingForEachOutput(exec.run.getId(), storedId, items.size());
         ArrayNode results = (ArrayNode) output.get("results");
-        int startIndex = output.path("completed").asInt(0);
         Instant started = Instant.now();
         audit.record("step.start", "step", storedId, exec.run.getId(), stepDetail(foreachStep, null, null, 0));
+        boolean parallel = "parallel".equalsIgnoreCase(step.path("mode").asText("serial"));
+        output.put("mode", parallel ? "parallel" : "serial");
+        if (parallel) {
+            return runForEachParallel(exec, foreachStep, storedId, stepId, definition, items, innerSteps, alias, output, started);
+        }
+        int startIndex = output.path("completed").asInt(0);
         JsonNode previousItem = exec.context.get("item");
         JsonNode previousAlias = exec.context.get(alias);
         JsonNode previousIndex = exec.context.get("index");
@@ -668,13 +757,109 @@ public class ChainEngine {
                 saveStep(exec.run.getId(), storedId, "running", 1, foreachStep, output, null, started, Instant.now());
                 exec.stepOutputs().set(stepId, output);
                 exec.context.set("steps", exec.stepOutputs());
-                exec.run.setContextJson(jsons.write(exec.context));
-                saveRun(exec.run);
+                saveContext(exec);
             }
         } finally {
             restoreLocal(exec.context, "item", previousItem);
             restoreLocal(exec.context, alias, previousAlias);
             restoreLocal(exec.context, "index", previousIndex);
+        }
+        return succeedControl(exec, storedId, stepId, foreachStep, output, started);
+    }
+
+    private StepOutcome runForEachParallel(
+            Exec exec,
+            JsonNode foreachStep,
+            String storedId,
+            String stepId,
+            JsonNode definition,
+            JsonNode items,
+            JsonNode innerSteps,
+            String alias,
+            ObjectNode output,
+            Instant started) {
+        ArrayNode results = (ArrayNode) output.get("results");
+        Semaphore limit = new Semaphore(maxConcurrency(foreachStep, Math.max(1, items.size())));
+        List<Future<IterationResult>> futures = new ArrayList<>();
+        boolean pauseRequested = false;
+        for (int index = 0; index < items.size(); index++) {
+            JsonNode item = items.get(index);
+            String prefix = storedId + "[" + index + "]";
+            if (iterationDone(exec.run.getId(), prefix, innerSteps)) {
+                saveIteration(results, index, restoredIteration(exec.run.getId(), prefix, innerSteps, item, index));
+                continue;
+            }
+            exec.run = requireRun(exec.run.getId());
+            if (exec.run.isPauseRequested()) {
+                pauseRequested = true;
+                break;
+            }
+            int current = index;
+            ObjectNode childContext = exec.context.deepCopy();
+            childContext.set("item", item);
+            childContext.put("index", current);
+            childContext.set(alias, item);
+            futures.add(executor.submit(() -> {
+                limit.acquireUninterruptibly();
+                try {
+                    Exec childExec = new Exec(requireRun(exec.run.getId()), exec.workflowId, definition, childContext, exec.resume);
+                    childExec.joinChild = true;
+                    childContext.path("steps").fieldNames().forEachRemaining(childExec.baselineSteps::add);
+                    childExec.compensations = exec.compensations;
+                    childExec.workflowStack.clear();
+                    childExec.workflowStack.addAll(exec.workflowStack);
+                    StepOutcome outcome = runSteps(childExec, innerSteps, prefix, definition);
+                    ObjectNode iteration = jsons.mapper().createObjectNode();
+                    iteration.put("index", current);
+                    iteration.set("item", item);
+                    ObjectNode iterationSteps = iteration.putObject("steps");
+                    for (JsonNode inner : innerSteps) {
+                        String innerId = inner.path("id").asText();
+                        if (childContext.path("steps").has(innerId)) {
+                            iterationSteps.set(innerId, childContext.path("steps").get(innerId));
+                        }
+                    }
+                    return new IterationResult(current, outcome, iteration, childExec.run.getError());
+                } finally {
+                    limit.release();
+                }
+            }));
+        }
+        String error = null;
+        StepOutcome combined = pauseRequested ? StepOutcome.PAUSED : StepOutcome.SUCCEEDED;
+        for (Future<IterationResult> future : futures) {
+            try {
+                IterationResult result = future.get();
+                saveIteration(results, result.index, result.iteration);
+                if (result.outcome == StepOutcome.FAILED) {
+                    combined = StepOutcome.FAILED;
+                    error = result.error;
+                } else if (result.outcome == StepOutcome.PAUSED && combined != StepOutcome.FAILED) {
+                    combined = StepOutcome.PAUSED;
+                }
+            } catch (Exception ex) {
+                combined = StepOutcome.FAILED;
+                error = ex.getMessage();
+            }
+        }
+        int completed = 0;
+        for (int index = 0; index < items.size(); index++) {
+            if (iterationDone(exec.run.getId(), storedId + "[" + index + "]", innerSteps)) {
+                completed++;
+            }
+        }
+        output.put("completed", completed);
+        output.put("count", items.size());
+        exec.stepOutputs().set(stepId, output);
+        exec.context.set("steps", exec.stepOutputs());
+        if (combined == StepOutcome.PAUSED) {
+            saveStep(exec.run.getId(), storedId, "running", 1, foreachStep, output, null, started, Instant.now());
+            pauseRun(requireRun(exec.run.getId()), storedId, exec.context);
+            return StepOutcome.PAUSED;
+        }
+        if (combined == StepOutcome.FAILED) {
+            saveStep(exec.run.getId(), storedId, "failed", 1, foreachStep, output, error, started, Instant.now());
+            return fail(exec, storedId, error == null ? "Parallel forEach failed" : error);
         }
         return succeedControl(exec, storedId, stepId, foreachStep, output, started);
     }
@@ -693,9 +878,8 @@ public class ChainEngine {
         rememberOutput(exec, stepId, last.output());
         rememberCompensation(exec, storedId, resolvedStep);
         exec.run = requireRun(exec.run.getId());
-        exec.run.setContextJson(jsons.write(exec.context));
         exec.run.setFailedStepId(null);
-        saveRun(exec.run);
+        saveContext(exec);
         return StepOutcome.SUCCEEDED;
     }
 
@@ -708,6 +892,7 @@ public class ChainEngine {
         StepResult last = StepResult.fail("Step did not run", null);
         Instant started = Instant.now();
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            workers.acquireUninterruptibly();
             try {
                 if (connectionId != null) {
                     circuitBreaker.beforeCall(connectionId);
@@ -740,6 +925,8 @@ public class ChainEngine {
                 if (connectionId != null) {
                     circuitBreaker.onFailure(connectionId);
                 }
+            } finally {
+                workers.release();
             }
             audit.record("step.retry", "step", storedId, run.getId(), stepDetail(resolvedStep, last.output(), last.error(), attempt));
             if (attempt < maxAttempts) {
@@ -1061,22 +1248,63 @@ public class ChainEngine {
         rememberOutput(exec, stepId, output);
         rememberCompensation(exec, storedId, step);
         exec.run = requireRun(exec.run.getId());
-        exec.run.setContextJson(jsons.write(exec.context));
         exec.run.setFailedStepId(null);
-        saveRun(exec.run);
+        saveContext(exec);
         audit.record("step.succeed", "step", storedId, exec.run.getId(), stepDetail(step, output, null, 1));
         return StepOutcome.SUCCEEDED;
     }
 
     private StepOutcome fail(Exec exec, String storedId, String error) {
         exec.run = requireRun(exec.run.getId());
-        if ("failed".equals(exec.run.getStatus())) {
+        if (exec.joinChild) {
+            exec.run.setError(error);
+            exec.run.setFailedStepId(storedId);
+            saveContext(exec);
             return StepOutcome.FAILED;
         }
-        exec.run.setContextJson(jsons.write(exec.context));
-        failRun(exec.run, exec.definition, storedId, error, exec.compensations);
+        synchronized (failLock) {
+            exec.run = requireRun(exec.run.getId());
+            if ("failed".equals(exec.run.getStatus())) {
+                return StepOutcome.FAILED;
+            }
+            exec.run.setContextJson(jsons.write(exec.context));
+            failRun(exec.run, exec.definition, storedId, error, exec.compensations);
+        }
         exec.run = requireRun(exec.run.getId());
         return StepOutcome.FAILED;
+    }
+
+    private void saveContext(Exec exec) {
+        synchronized (persistLock) {
+            RunEntity latest = runs.findById(exec.run.getId()).orElse(exec.run);
+            if (exec.joinChild) {
+                ObjectNode stored = (ObjectNode) jsons.read(latest.getContextJson());
+                if (!stored.has("steps") || !stored.get("steps").isObject()) {
+                    stored.set("steps", jsons.mapper().createObjectNode());
+                }
+                ObjectNode steps = (ObjectNode) stored.get("steps");
+                exec.stepOutputs().fields().forEachRemaining(entry -> {
+                    if (!exec.baselineSteps.contains(entry.getKey())) {
+                        steps.set(entry.getKey(), entry.getValue());
+                    }
+                });
+                latest.setContextJson(jsons.write(stored));
+            } else {
+                latest.setContextJson(jsons.write(exec.context));
+            }
+            latest.setPauseRequested(latest.isPauseRequested() || exec.run.isPauseRequested());
+            if (exec.run.getCurrentStepId() != null) {
+                latest.setCurrentStepId(exec.run.getCurrentStepId());
+            }
+            if (exec.run.getFailedStepId() != null) {
+                latest.setFailedStepId(exec.run.getFailedStepId());
+            }
+            if (exec.run.getError() != null) {
+                latest.setError(exec.run.getError());
+            }
+            runs.save(latest);
+            exec.run = latest;
+        }
     }
 
     private void rememberOutput(Exec exec, String stepId, JsonNode output) {
@@ -1172,7 +1400,68 @@ public class ChainEngine {
         if ("switch".equals(type) || step.has("cases") || (step.has("switch") && !step.has("connectionId"))) {
             return "switch";
         }
+        if ("serial".equals(type) || "sequence".equals(type) || "sequential".equals(type)) {
+            return "serial";
+        }
         return type;
+    }
+
+    private int maxConcurrency(JsonNode node, int childCount) {
+        int configured = node.path("maxConcurrency").asInt(node.path("threads").asInt(Math.max(1, childCount)));
+        return Math.max(1, configured);
+    }
+
+    private ObjectNode serialOutput(Exec exec, JsonNode children) {
+        ObjectNode output = jsons.mapper().createObjectNode();
+        output.put("mode", "serial");
+        ObjectNode steps = output.putObject("steps");
+        if (children != null && children.isArray()) {
+            for (JsonNode child : children) {
+                String childId = child.path("id").asText();
+                if (exec.stepOutputs().has(childId)) {
+                    steps.set(childId, exec.stepOutputs().get(childId));
+                }
+            }
+        }
+        return output;
+    }
+
+    private void mergeChildOutputs(Exec exec, ChildResult result) {
+        JsonNode output = result.output == null ? jsons.mapper().nullNode() : result.output;
+        exec.stepOutputs().set(result.stepId, output);
+        JsonNode childSteps = result.context.path("steps");
+        if (childSteps.isObject()) {
+            childSteps.fields().forEachRemaining(entry -> {
+                if (!exec.stepOutputs().has(entry.getKey())) {
+                    exec.stepOutputs().set(entry.getKey(), entry.getValue());
+                }
+            });
+        }
+    }
+
+    private boolean iterationDone(String runId, String prefix, JsonNode innerSteps) {
+        for (JsonNode inner : innerSteps) {
+            RunStepEntity existing = findStep(runId, storedId(prefix, inner.path("id").asText()));
+            if (existing == null || !done(existing.getStatus())) {
+                return false;
+            }
+        }
+        return innerSteps.isArray() && !innerSteps.isEmpty();
+    }
+
+    private ObjectNode restoredIteration(String runId, String prefix, JsonNode innerSteps, JsonNode item, int index) {
+        ObjectNode iteration = jsons.mapper().createObjectNode();
+        iteration.put("index", index);
+        iteration.set("item", item);
+        ObjectNode steps = iteration.putObject("steps");
+        for (JsonNode inner : innerSteps) {
+            String innerId = inner.path("id").asText();
+            RunStepEntity existing = findStep(runId, storedId(prefix, innerId));
+            if (existing != null && existing.getOutputJson() != null) {
+                steps.set(innerId, jsons.read(existing.getOutputJson()));
+            }
+        }
+        return iteration;
     }
 
     private int countSteps(JsonNode steps) {
@@ -1221,6 +1510,8 @@ public class ChainEngine {
         private final JsonNode definition;
         private final ObjectNode context;
         private final boolean resume;
+        private boolean joinChild;
+        private final Set<String> baselineSteps = ConcurrentHashMap.newKeySet();
         private final List<String> workflowStack = new ArrayList<>();
         private List<Compensation> compensations = Collections.synchronizedList(new ArrayList<>());
 
@@ -1244,4 +1535,6 @@ public class ChainEngine {
     private record Compensation(String storedId, JsonNode step) {}
 
     private record ChildResult(String stepId, StepOutcome outcome, JsonNode output, String error, ObjectNode context) {}
+
+    private record IterationResult(int index, StepOutcome outcome, ObjectNode iteration, String error) {}
 }

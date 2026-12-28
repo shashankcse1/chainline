@@ -35,3 +35,4 @@ chainline:
   circuit-failure-threshold: 5
   circuit-reset-ms: 30000
   scheduler-enabled: true
+  thread-pool-size: 32

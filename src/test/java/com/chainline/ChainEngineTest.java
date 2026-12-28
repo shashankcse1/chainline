@@ -790,6 +790,182 @@ class ChainEngineTest {
     }
 
     @Test
+    void runsSerialAndParallelMultithreadedCases() throws Exception {
+        post("/api/connections", """
+                {
+                  "id": "thread-mock",
+                  "name": "Thread mock",
+                  "kind": "rest",
+                  "config": { "baseUrl": "http://127.0.0.1:%d", "auth": { "type": "none" } }
+                }
+                """.formatted(port));
+        post("/api/workflows", """
+                {
+                  "id": "serial-parallel-chain",
+                  "name": "Serial and parallel",
+                  "definition": {
+                    "resilience": { "maxAttempts": 1 },
+                    "steps": [
+                      {
+                        "id": "prepare",
+                        "type": "serial",
+                        "steps": [
+                          {
+                            "id": "fetchOrder",
+                            "type": "rest",
+                            "connectionId": "thread-mock",
+                            "method": "GET",
+                            "path": "/mock/orders/{{input.orderId}}"
+                          },
+                          {
+                            "id": "fetchCustomer",
+                            "type": "rest",
+                            "connectionId": "thread-mock",
+                            "method": "GET",
+                            "path": "/mock/customers/{{steps.fetchOrder.body.customerId}}"
+                          }
+                        ]
+                      },
+                      {
+                        "id": "slowPair",
+                        "type": "parallel",
+                        "maxConcurrency": 2,
+                        "steps": [
+                          {
+                            "id": "slowA",
+                            "type": "rest",
+                            "connectionId": "thread-mock",
+                            "method": "GET",
+                            "path": "/mock/slow"
+                          },
+                          {
+                            "id": "slowB",
+                            "type": "rest",
+                            "connectionId": "thread-mock",
+                            "method": "GET",
+                            "path": "/mock/slow"
+                          }
+                        ]
+                      },
+                      {
+                        "id": "notifyEach",
+                        "forEach": "{{input.people}}",
+                        "as": "person",
+                        "mode": "parallel",
+                        "maxConcurrency": 2,
+                        "steps": [
+                          {
+                            "id": "notify",
+                            "type": "rest",
+                            "connectionId": "thread-mock",
+                            "method": "POST",
+                            "path": "/mock/shipments",
+                            "body": { "orderId": "{{person.id}}" }
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                }
+                """);
+        post("/api/workflows", """
+                {
+                  "id": "serial-slow-chain",
+                  "name": "Serial slow",
+                  "definition": {
+                    "resilience": { "maxAttempts": 1 },
+                    "steps": [
+                      {
+                        "id": "slowA",
+                        "type": "rest",
+                        "connectionId": "thread-mock",
+                        "method": "GET",
+                        "path": "/mock/slow"
+                      },
+                      {
+                        "id": "slowB",
+                        "type": "rest",
+                        "connectionId": "thread-mock",
+                        "method": "GET",
+                        "path": "/mock/slow"
+                      }
+                    ]
+                  }
+                }
+                """);
+        post("/api/workflows", """
+                {
+                  "id": "workflow-parallel-chain",
+                  "name": "Workflow parallel",
+                  "definition": {
+                    "mode": "parallel",
+                    "maxConcurrency": 2,
+                    "resilience": { "maxAttempts": 1 },
+                    "steps": [
+                      {
+                        "id": "slowA",
+                        "type": "rest",
+                        "connectionId": "thread-mock",
+                        "method": "GET",
+                        "path": "/mock/slow"
+                      },
+                      {
+                        "id": "slowB",
+                        "type": "rest",
+                        "connectionId": "thread-mock",
+                        "method": "GET",
+                        "path": "/mock/slow"
+                      }
+                    ]
+                  }
+                }
+                """);
+
+        JsonNode run = post("/api/workflows/serial-parallel-chain/runs", """
+                {
+                  "action": "start",
+                  "input": {
+                    "orderId": "1001",
+                    "people": [ { "id": "p-1" }, { "id": "p-2" } ]
+                  }
+                }
+                """);
+        assertEquals("succeeded", run.path("status").asText(), run.toString());
+        assertEquals("serial", run.path("context").path("steps").path("prepare").path("mode").asText());
+        assertEquals("c-9", run.path("context").path("steps").path("prepare").path("steps").path("fetchOrder").path("body").path("customerId").asText());
+        assertEquals("riley.chen@examplecorp.com", run.path("context").path("steps").path("fetchCustomer").path("body").path("email").asText());
+        assertEquals("parallel", run.path("context").path("steps").path("slowPair").path("mode").asText());
+        assertEquals("done", run.path("context").path("steps").path("slowPair").path("slowA").path("body").path("status").asText());
+        assertEquals("done", run.path("context").path("steps").path("slowB").path("body").path("status").asText());
+        assertEquals("parallel", run.path("context").path("steps").path("notifyEach").path("mode").asText());
+        assertEquals(2, run.path("context").path("steps").path("notifyEach").path("completed").asInt());
+        assertEquals("shp-p-1", run.path("context").path("steps").path("notifyEach").path("results").get(0).path("steps").path("notify").path("body").path("shipmentId").asText());
+        assertEquals("shp-p-2", run.path("context").path("steps").path("notifyEach").path("results").get(1).path("steps").path("notify").path("body").path("shipmentId").asText());
+        assertTrue(stepDuration(run, "slowPair") < 2000, "parallel slowPair took " + stepDuration(run, "slowPair") + "ms");
+
+        JsonNode serial = post("/api/workflows/serial-slow-chain/runs", "{ \"action\": \"start\", \"input\": {} }");
+        assertEquals("succeeded", serial.path("status").asText(), serial.toString());
+        long serialDuration = stepDuration(serial, "slowA") + stepDuration(serial, "slowB");
+        assertTrue(serialDuration >= 2200, "serial slow calls took " + serialDuration + "ms");
+
+        JsonNode workflowParallel = post("/api/workflows/workflow-parallel-chain/runs", "{ \"action\": \"start\", \"input\": {} }");
+        assertEquals("succeeded", workflowParallel.path("status").asText(), workflowParallel.toString());
+        assertEquals("done", workflowParallel.path("context").path("steps").path("slowA").path("body").path("status").asText());
+        assertEquals("done", workflowParallel.path("context").path("steps").path("slowB").path("body").path("status").asText());
+        long workflowDuration = Math.max(stepDuration(workflowParallel, "slowA"), stepDuration(workflowParallel, "slowB"));
+        assertTrue(workflowDuration < 2000, "workflow parallel calls took " + workflowDuration + "ms");
+    }
+
+    private long stepDuration(JsonNode run, String stepId) {
+        for (JsonNode step : run.path("steps")) {
+            if (stepId.equals(step.path("stepId").asText())) {
+                return step.path("durationMs").asLong();
+            }
+        }
+        throw new AssertionError("Missing step " + stepId + " in " + run);
+    }
+
+    @Test
     void auditsStepInputAndOutputAndRedactsSecrets() throws Exception {
         post("/api/connections", """
                 {

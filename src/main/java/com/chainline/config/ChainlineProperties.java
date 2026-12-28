@@ -14,6 +14,7 @@ public class ChainlineProperties {
     private int circuitFailureThreshold = 5;
     private int circuitResetMs = 30_000;
     private boolean schedulerEnabled = true;
+    private int threadPoolSize = 32;
 
     public String getConfigDir() {
         return configDir;
@@ -93,5 +94,13 @@ public class ChainlineProperties {
 
     public void setSchedulerEnabled(boolean schedulerEnabled) {
         this.schedulerEnabled = schedulerEnabled;
+    }
+
+    public int getThreadPoolSize() {
+        return threadPoolSize;
+    }
+
+    public void setThreadPoolSize(int threadPoolSize) {
+        this.threadPoolSize = threadPoolSize;
     }
 }
