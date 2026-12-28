@@ -75,7 +75,7 @@
   {
     "id": "resume-gate",
     "name": "Resume after gate failure",
-    "description": "Fails while the mock gate is closed. Open the gate, then resume to rerun only the failed step.",
+    "description": "Fails while the mock gate is closed. Open the gate, then resume from the request body to rerun only the failed step.",
     "definition": {
       "resilience": {
         "maxAttempts": 1,

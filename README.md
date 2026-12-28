@@ -13,9 +13,10 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - Sequential chaining of any combination of those step types
 - Template mapping such as `{{input.orderId}}` and `{{steps.fetchOrder.body.customerId}}`
 - Checkpoints after every successful step
-- Resume of a failed run that reruns only the failed step and anything after it
+- Pause and resume from the request body
+- Resume of a paused or failed run that continues from the checkpoint and skips steps that already succeeded
 - Retries with backoff, timeouts, and a per-connection circuit breaker
-- An audit log for configuration changes, runs, retries, and resumes
+- An audit log for configuration changes, runs, retries, pauses, and resumes
 
 ## Run locally
 
@@ -279,9 +280,11 @@ Script step: `scriptId` and `args`. The script receives JSON on stdin:
 
 ### Pause and resume
 
-Pause and resume are request-body actions. A paused or failed run keeps its checkpoint. Resume skips steps that already succeeded and continues from the paused or failed step.
+Pause and resume are request-body actions. Put `action` in the JSON body. Do not put pause or resume in the URL.
 
-Start asynchronously if you want to pause a run that is still executing:
+A run status is `running`, `paused`, `failed`, or `succeeded`. After every successful step the run stores a checkpoint: completed step outputs stay in `context.steps`, and `currentStepId` names the next step. Resume skips steps that already succeeded and continues from the paused or failed step.
+
+Start a run from the body. Omit `async`, or set it to `false`, to wait for the run to finish. Set `"async": true` when you want the start call to return immediately so another request can pause the run.
 
 ```bash
 curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
@@ -289,7 +292,9 @@ curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
   -d '{ "action": "start", "async": true, "input": { "orderId": "1001" } }'
 ```
 
-Pause after the current step finishes:
+The start response includes the new `id`. Use that value as `<runId>`.
+
+Pause a running run. The current step is allowed to finish, then the run status becomes `paused`. While the pause is waiting for that step, the run shows `"pauseRequested": true`.
 
 ```bash
 curl -s http://127.0.0.1:43147/api/runs/<runId> \
@@ -297,7 +302,31 @@ curl -s http://127.0.0.1:43147/api/runs/<runId> \
   -d '{ "action": "pause" }'
 ```
 
-Resume a paused or failed run:
+Inspect the checkpoint:
+
+```bash
+curl -s http://127.0.0.1:43147/api/runs/<runId>
+```
+
+A paused run looks like this:
+
+```json
+{
+  "id": "<runId>",
+  "status": "paused",
+  "currentStepId": "fetchCustomer",
+  "failedStepId": null,
+  "pauseRequested": false,
+  "context": {
+    "input": { "orderId": "1001" },
+    "steps": {
+      "fetchOrder": { "body": { "id": "1001", "customerId": "c-9" } }
+    }
+  }
+}
+```
+
+Resume a paused or failed run from the body. Resume waits for the remaining steps unless `"async": true` is also set.
 
 ```bash
 curl -s http://127.0.0.1:43147/api/runs/<runId> \
@@ -305,15 +334,31 @@ curl -s http://127.0.0.1:43147/api/runs/<runId> \
   -d '{ "action": "resume" }'
 ```
 
-The same actions can be sent to `POST /api/runs` or `POST /api/workflows/<workflowId>/runs` with `runId` in the body:
+The same actions can be sent with `runId` in the body:
 
-```json
-{ "action": "pause", "runId": "<runId>" }
+```bash
+curl -s http://127.0.0.1:43147/api/runs \
+  -H 'Content-Type: application/json' \
+  -d '{ "action": "pause", "runId": "<runId>" }'
 ```
 
-```json
-{ "action": "resume", "runId": "<runId>" }
+```bash
+curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
+  -H 'Content-Type: application/json' \
+  -d '{ "action": "resume", "runId": "<runId>" }'
 ```
+
+| Body | Where to POST | Result |
+| --- | --- | --- |
+| `{ "action": "start", "input": { ... } }` | `/api/workflows/{workflowId}/runs` | Starts a new run |
+| `{ "action": "start", "async": true, "input": { ... } }` | `/api/workflows/{workflowId}/runs` | Starts a run and returns immediately |
+| `{ "action": "pause" }` | `/api/runs/{runId}` | Pauses that run after the current step |
+| `{ "action": "pause", "runId": "<runId>" }` | `/api/runs` or `/api/workflows/{workflowId}/runs` | Pauses the run named in the body |
+| `{ "action": "resume" }` | `/api/runs/{runId}` | Resumes a paused or failed run |
+| `{ "action": "resume", "runId": "<runId>" }` | `/api/runs` or `/api/workflows/{workflowId}/runs` | Resumes the run named in the body |
+| `{ "action": "resume", "async": true }` | `/api/runs/{runId}` | Resumes and returns immediately |
+
+The sample workflow `resume-gate` fails while the mock gate is closed. Close the gate, start the workflow, open the gate, then resume from the body. Resume reruns only `passGate`.
 
 The sample MySQL, SQL Server, and Snowflake connections are templates. Set real hosts and passwords before running those workflows. The fulfillment, retry, and resume samples use the built-in mock REST endpoints and a local bash script.
 
