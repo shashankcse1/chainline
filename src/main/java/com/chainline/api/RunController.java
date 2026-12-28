@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.List;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -32,16 +33,18 @@ public class RunController {
     }
 
     @PostMapping
-    public ObjectNode control(@RequestBody JsonNode body) {
-        return engine.control(body == null ? JsonNodeFactory.instance.objectNode() : body);
+    public ResponseEntity<JsonNode> control(@RequestBody JsonNode body) {
+        var response = engine.controlResponse(body == null ? JsonNodeFactory.instance.objectNode() : body);
+        return ResponseEntity.status(response.httpStatus()).body(response.body());
     }
 
     @PostMapping("/{id}")
-    public ObjectNode controlRun(@PathVariable String id, @RequestBody(required = false) JsonNode body) {
+    public ResponseEntity<JsonNode> controlRun(@PathVariable String id, @RequestBody(required = false) JsonNode body) {
         ObjectNode request = body instanceof ObjectNode object
                 ? object.deepCopy()
                 : JsonNodeFactory.instance.objectNode();
         request.put("runId", id);
-        return engine.control(request);
+        var response = engine.controlResponse(request);
+        return ResponseEntity.status(response.httpStatus()).body(response.body());
     }
 }

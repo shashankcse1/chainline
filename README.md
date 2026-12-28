@@ -16,6 +16,7 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - [Control flow](#control-flow)
 - [Data handling](#data-handling)
 - [Inbound triggers](#inbound-triggers)
+- [Caller response](#caller-response)
 - [Conditions, retries, and circuit breaking](#conditions-retries-and-circuit-breaking)
 - [Pause and resume](#pause-and-resume)
 - [Audit and secret trimming](#audit-and-secret-trimming)
@@ -39,6 +40,7 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - Array responses and nested `forEach` over arrays
 - Optional `failOnEmpty` so HTTP 200 with an empty array can be tracked as a failed step
 - Webhook and schedule triggers
+- Optional caller response: HTTP 200 with `success`, `failure`, or another static value
 - Connection secrets resolved from environment variables such as `${ORDERS_MYSQL_PASSWORD}`
 - Checkpoints after every successful step
 - Pause and resume from the request body
@@ -95,7 +97,7 @@ A workflow definition looks like this:
 }
 ```
 
-Optional definition fields: `resilience`, `trigger`, and `compensate`.
+Optional definition fields: `resilience`, `trigger`, `compensate`, and `response`.
 
 Every step needs an `id`. Connector steps also need `type` and `connectionId`. Control-flow and data steps use `type` values such as `if`, `switch`, `parallel`, `workflow`, `map`, `paginate`, and `poll`. A `forEach` step needs `forEach` and nested `steps`.
 
@@ -1170,6 +1172,67 @@ A workflow can also start on an interval:
 
 `everyMs` must be at least 1000. The scheduler checks about every 5 seconds and starts a due workflow asynchronously. The first check after startup can start the workflow immediately. Disable a scheduled workflow with `"enabled": false`, or turn the scheduler off with `chainline.scheduler-enabled: false`.
 
+## Caller response
+
+By default, start and resume return the full run view: run id, status, checkpoints, and step output. Add `response` on the workflow when the caller should get HTTP 200 and a short body instead.
+
+Return `success` or `failure`:
+
+```json
+{
+  "id": "static-response",
+  "definition": {
+    "response": {
+      "httpStatus": 200,
+      "success": "success",
+      "failure": "failure"
+    },
+    "steps": [
+      {
+        "id": "search",
+        "type": "rest",
+        "connectionId": "local-mock",
+        "method": "GET",
+        "path": "/mock/search",
+        "query": { "q": "{{input.q}}" },
+        "failOnEmpty": true
+      }
+    ]
+  }
+}
+```
+
+```bash
+curl -s -D - http://127.0.0.1:43147/api/workflows/static-response/runs \
+  -H 'Content-Type: application/json' \
+  -d '{ "action": "start", "input": { "q": "riley.chen" } }'
+```
+
+A successful run returns HTTP `200` and the JSON string `"success"`. A failed run still returns HTTP `200`, with `"failure"`. The same mapping applies to `POST /api/hooks/{workflowId}` and to resume.
+
+Always return one static value:
+
+```json
+"response": {
+  "httpStatus": 200,
+  "body": "accepted"
+}
+```
+
+`success`, `failure`, and `body` can also be an object. Templates can read the run input, step output, and run status:
+
+```json
+"response": {
+  "httpStatus": 200,
+  "success": { "result": "success", "orderId": "{{input.orderId}}" },
+  "failure": { "result": "failure", "error": "{{run.error}}" }
+}
+```
+
+`httpStatus` defaults to `200`. `GET /api/runs/{id}` still returns the full checkpoint, even when the start call returned a short body.
+
+The sample workflow `static-response` uses this mapping.
+
 ## Conditions, retries, and circuit breaking
 
 Skip a step when `when` is false:
@@ -1324,6 +1387,7 @@ The engine still keeps the full checkpoint internally so pause and resume can co
 | `nested-notify` | Nested `forEach` and a sub-workflow | Built-in mocks |
 | `compensate-shipment` | Undo a shipment after a later ERP failure | Built-in mocks |
 | `notify-person` | Reusable child workflow | Built-in mocks |
+| `static-response` | HTTP 200 with `success` or `failure` | Built-in mocks |
 | `ad-user-lookup` | AD search, then REST | Real `corp-ad` host and password |
 | `mysql-table-lookup` | MySQL table select | `ORDERS_MYSQL_PASSWORD` or a saved password |
 | `sqlserver-procedure` | SQL Server stored procedure | Real `erp-sqlserver` password |
@@ -1364,8 +1428,8 @@ The sample MySQL, SQL Server, Snowflake, and Active Directory connections are te
 | GET/PUT/DELETE | `/api/scripts/{id}` | Read, update, or delete a script |
 | GET/POST | `/api/workflows` | List or create workflows |
 | GET/PUT/DELETE | `/api/workflows/{id}` | Read, update, or delete a workflow |
-| POST | `/api/workflows/{id}/runs` | Start, pause, or resume a run from the body |
-| POST | `/api/hooks/{workflowId}` | Start a run from a webhook body |
+| POST | `/api/workflows/{id}/runs` | Start, pause, or resume a run from the body. A workflow `response` can replace the body and set the HTTP status |
+| POST | `/api/hooks/{workflowId}` | Start a run from a webhook body. Uses the same `response` mapping |
 | GET | `/api/runs` | Recent runs |
 | GET | `/api/runs/{id}` | Run state, checkpoints, and step output |
 | POST | `/api/runs` | Pause or resume a run from the body |

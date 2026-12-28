@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.List;
 import java.util.Map;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -59,7 +60,9 @@ public class WorkflowController {
     }
 
     @PostMapping("/{id}/runs")
-    public ObjectNode run(@PathVariable String id, @RequestBody(required = false) JsonNode body) {
-        return engine.handleWorkflowRun(id, body == null ? com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode() : body);
+    public ResponseEntity<JsonNode> run(@PathVariable String id, @RequestBody(required = false) JsonNode body) {
+        var response = engine.handleWorkflowRunResponse(
+                id, body == null ? com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode() : body);
+        return ResponseEntity.status(response.httpStatus()).body(response.body());
     }
 }

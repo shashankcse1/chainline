@@ -91,8 +91,12 @@ public class ChainEngine {
     }
 
     public ObjectNode handleWorkflowRun(String workflowId, JsonNode request) {
+        return asObject(handleWorkflowRunResponse(workflowId, request).body());
+    }
+
+    public WorkflowResponse handleWorkflowRunResponse(String workflowId, JsonNode request) {
         String action = request.path("action").asText("start").toLowerCase(Locale.ROOT);
-        return switch (action) {
+        ObjectNode runView = switch (action) {
             case "start" -> start(workflowId, request);
             case "pause", "resume" -> {
                 String runId = request.path("runId").asText(null);
@@ -103,9 +107,26 @@ public class ChainEngine {
             }
             default -> throw new ApiException(400, "action must be start, pause, or resume");
         };
+        if ("pause".equals(action)) {
+            return WorkflowResponse.runView(runView);
+        }
+        return callerResponse(workflowId, runView);
     }
 
     public ObjectNode startFromHook(String workflowId, JsonNode body) {
+        return asObject(startFromHookResponse(workflowId, body).body());
+    }
+
+    private ObjectNode asObject(JsonNode body) {
+        if (body instanceof ObjectNode object) {
+            return object;
+        }
+        ObjectNode wrapper = jsons.mapper().createObjectNode();
+        wrapper.set("result", body);
+        return wrapper;
+    }
+
+    public WorkflowResponse startFromHookResponse(String workflowId, JsonNode body) {
         ObjectNode request = jsons.mapper().createObjectNode();
         request.put("action", "start");
         if (body != null && body.has("input")) {
@@ -119,7 +140,7 @@ public class ChainEngine {
         } else {
             request.set("input", body == null || body.isNull() ? jsons.mapper().createObjectNode() : body);
         }
-        return start(workflowId, request);
+        return callerResponse(workflowId, start(workflowId, request));
     }
 
     public ObjectNode control(JsonNode request) {
@@ -133,6 +154,20 @@ public class ChainEngine {
             case "resume" -> resume(runId, request);
             default -> throw new ApiException(400, "action must be pause or resume");
         };
+    }
+
+    public WorkflowResponse controlResponse(JsonNode request) {
+        String action = request.path("action").asText("").toLowerCase(Locale.ROOT);
+        ObjectNode runView = control(request);
+        if (!"resume".equals(action)) {
+            return WorkflowResponse.runView(runView);
+        }
+        return callerResponse(runView.path("workflowId").asText(), runView);
+    }
+
+    public WorkflowResponse callerResponse(String workflowId, ObjectNode runView) {
+        WorkflowEntity workflow = catalog.requireWorkflow(workflowId);
+        return WorkflowResponse.from(jsons.read(workflow.getDefinitionJson()), runView, templates);
     }
 
     public ObjectNode start(String workflowId, JsonNode request) {

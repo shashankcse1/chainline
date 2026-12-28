@@ -540,6 +540,83 @@ class ChainEngineTest {
     }
 
     @Test
+    void returnsConfiguredHttp200SuccessFailureOrStaticBody() throws Exception {
+        post("/api/connections", """
+                {
+                  "id": "response-mock",
+                  "name": "Response mock",
+                  "kind": "rest",
+                  "config": { "baseUrl": "http://127.0.0.1:%d", "auth": { "type": "none" } }
+                }
+                """.formatted(port));
+        post("/api/workflows", """
+                {
+                  "id": "response-chain",
+                  "name": "Response chain",
+                  "definition": {
+                    "resilience": { "maxAttempts": 1, "backoffMs": 10 },
+                    "response": {
+                      "httpStatus": 200,
+                      "success": "success",
+                      "failure": "failure"
+                    },
+                    "steps": [
+                      {
+                        "id": "search",
+                        "type": "rest",
+                        "connectionId": "response-mock",
+                        "method": "GET",
+                        "path": "/mock/search",
+                        "query": { "q": "{{input.q}}" },
+                        "failOnEmpty": true
+                      }
+                    ]
+                  }
+                }
+                """);
+        post("/api/workflows", """
+                {
+                  "id": "static-chain",
+                  "name": "Static chain",
+                  "definition": {
+                    "response": { "httpStatus": 200, "body": "accepted" },
+                    "steps": [
+                      {
+                        "id": "fetchOrder",
+                        "type": "rest",
+                        "connectionId": "response-mock",
+                        "method": "GET",
+                        "path": "/mock/orders/{{input.orderId}}"
+                      }
+                    ]
+                  }
+                }
+                """);
+
+        ResponseEntity<String> success = postEntity("/api/workflows/response-chain/runs", """
+                { "action": "start", "input": { "q": "riley.chen" } }
+                """);
+        assertEquals(200, success.getStatusCode().value());
+        assertEquals("success", mapper.readTree(success.getBody()).asText());
+
+        ResponseEntity<String> failure = postEntity("/api/workflows/response-chain/runs", """
+                { "action": "start", "input": { "q": "missing" } }
+                """);
+        assertEquals(200, failure.getStatusCode().value());
+        assertEquals("failure", mapper.readTree(failure.getBody()).asText());
+
+        ResponseEntity<String> hooked = postEntity("/api/hooks/response-chain", "{ \"q\": \"riley.chen\" }");
+        assertEquals(200, hooked.getStatusCode().value());
+        assertEquals("success", mapper.readTree(hooked.getBody()).asText());
+
+        ResponseEntity<String> staticBody = postEntity("/api/workflows/static-chain/runs", """
+                { "action": "start", "input": { "orderId": "1001" } }
+                """);
+        assertEquals(200, staticBody.getStatusCode().value());
+        assertEquals("accepted", mapper.readTree(staticBody.getBody()).asText());
+    }
+
+    @Test
     void auditsStepInputAndOutputAndRedactsSecrets() throws Exception {
         post("/api/connections", """
                 {
@@ -602,9 +679,13 @@ class ChainEngineTest {
     }
 
     private JsonNode post(String path, String body) throws Exception {
+        ResponseEntity<String> response = postEntity(path, body);
+        return mapper.readTree(response.getBody() == null ? "{}" : response.getBody());
+    }
+
+    private ResponseEntity<String> postEntity(String path, String body) {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
-        ResponseEntity<String> response = rest.postForEntity(path, new HttpEntity<>(body, headers), String.class);
-        return mapper.readTree(response.getBody() == null ? "{}" : response.getBody());
+        return rest.postForEntity(path, new HttpEntity<>(body, headers), String.class);
     }
 }
