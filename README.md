@@ -2,6 +2,22 @@
 
 Chainline is a Java microservice that runs configuration-defined integration chains. A workflow can mix REST calls, MySQL, SQL Server, Snowflake, Active Directory JNDI calls, and bash or PowerShell scripts. Each step can read the run input or any earlier step output. No application code is required to add a new chain: connections, scripts, and workflows are JSON or YAML.
 
+## Contents
+
+- [What it does](#what-it-does)
+- [Run locally](#run-locally)
+- [Configuration model](#configuration-model)
+- [Chaining and templates](#chaining-and-templates)
+- [Connections and authentication](#connections-and-authentication)
+- [Step types](#step-types)
+- [Empty results](#empty-results)
+- [Array responses and forEach](#array-responses-and-foreach)
+- [Conditions, retries, and circuit breaking](#conditions-retries-and-circuit-breaking)
+- [Pause and resume](#pause-and-resume)
+- [Audit and secret trimming](#audit-and-secret-trimming)
+- [Sample workflows](#sample-workflows)
+- [API](#api)
+
 ## What it does
 
 - REST connections with GET, POST, PUT, PATCH, DELETE, HEAD, and OPTIONS
@@ -12,13 +28,13 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - Optional parameterized SQL `query` and `execute` operations
 - Saved bash or PowerShell scripts, with step arguments passed as JSON on stdin
 - Sequential chaining of any combination of those step types
-- Template mapping such as `{{input.orderId}}` and `{{steps.fetchOrder.body.customerId}}`
+- Template mapping such as `{{input.orderId}}`, `{{steps.fetchOrder.body.customerId}}`, and `{{steps.search.body.0.id}}`
+- Array responses and `forEach` over arrays
+- Optional `failOnEmpty` so HTTP 200 with an empty array can be tracked as a failed step
 - Checkpoints after every successful step
 - Pause and resume from the request body
 - Resume of a paused or failed run that continues from the checkpoint and skips steps that already succeeded
 - Retries with backoff, timeouts, and a per-connection circuit breaker
-- Optional `failOnEmpty` so HTTP 200 with an empty array can be tracked as a failed step
-- Array responses, indexed mapping such as `{{steps.search.body.0.id}}`, and `forEach` over arrays
 - An audit log for configuration changes, runs, step input and output, retries, pauses, and resumes, with secrets trimmed
 
 ## Run locally
@@ -29,9 +45,16 @@ Java 21 and Maven are required.
 mvn spring-boot:run
 ```
 
-The service listens on port `43147`. Sample connections, scripts, and workflows load from `config/` on first start. Runtime state is stored in `./data/chainline`.
+The service listens on port `43147`. Sample connections, scripts, and workflows load from `config/` when those ids are not already stored. Runtime state is stored in `./data/chainline`.
 
-## Usage
+```bash
+mvn test
+curl -s http://127.0.0.1:43147/health
+```
+
+Config files can be JSON or YAML: `connections.json`, `scripts.json`, `workflows.json`, or the same names with `.yml` / `.yaml`.
+
+## Configuration model
 
 There are three separate configs:
 
@@ -41,9 +64,24 @@ There are three separate configs:
 
 Edit the files in `config/`, or call the API. Secrets in connection configs are omitted from read responses. Send a blank secret on update to keep the stored value.
 
-### Define a chain
+A workflow definition looks like this:
 
-Chaining is the ordered `steps` list on a workflow. Each step is one call. The run starts with the JSON you POST as `input`. After a step succeeds, its result is stored under `steps.<stepId>`, and later steps read those values with `{{...}}` templates.
+```json
+{
+  "id": "fulfill-order",
+  "name": "Fulfill order",
+  "definition": {
+    "resilience": { "maxAttempts": 3, "backoffMs": 200, "backoffMultiplier": 2 },
+    "steps": [ ]
+  }
+}
+```
+
+Every step needs an `id`. Connector steps also need `type` and `connectionId`. A `forEach` step needs `forEach` and nested `steps`.
+
+## Chaining and templates
+
+Chaining is the ordered `steps` list on a workflow. Each step is one call, or one `forEach` loop. The run starts with the JSON you POST as `input`. After a step succeeds, its result is stored under `steps.<stepId>`, and later steps read those values with `{{...}}` templates.
 
 Start a run like this. `action` belongs in the body:
 
@@ -56,6 +94,20 @@ curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
 That `input` object is available to every step as `{{input.orderId}}`.
 
 You can mix any order: REST → Active Directory → MySQL → script → Snowflake → REST. A later step can reference an earlier step id.
+
+### Template rules
+
+| Template | Result |
+| --- | --- |
+| `{{input.orderId}}` | Run input field |
+| `{{steps.fetchOrder.body.customerId}}` | Field from an earlier REST body |
+| `{{steps.findCustomer.rows.0.email}}` | First database row |
+| `{{steps.search.body.0.id}}` | First element of an array body |
+| `{{steps.findUser.first.attributes.mail}}` | First Active Directory match |
+| `{{steps.buildShipment.output.orderId}}` | Parsed script stdout |
+| `"{{steps.search.body}}"` | The whole array or object, when the template is the entire value |
+
+When `{{...}}` is the entire string, Chainline keeps the original JSON type: object, array, number, or boolean. When the template sits inside other text, such as `/orders/{{input.orderId}}`, the value is inserted as text.
 
 ### Call 1 and call 2 inputs
 
@@ -92,7 +144,9 @@ Call 2 uses call 1’s response:
 }
 ```
 
-A REST step stores this shape:
+### Output shapes
+
+A REST step stores:
 
 ```json
 {
@@ -102,7 +156,15 @@ A REST step stores this shape:
 }
 ```
 
-Call 2 reads `steps.fetchOrder.body.customerId`. A database select stores `rows`, so the next step can use `{{steps.findCustomer.rows.0.email}}`. A script stores parsed stdout under `output`. An Active Directory search stores `entries`, `count`, and `first`, so the next step can use `{{steps.findUser.first.attributes.mail}}` or `{{steps.findUser.entries.0.dn}}`. When a call returns an array, keep the whole array with `{{steps.search.body}}` or read one element with `{{steps.search.body.0.id}}`.
+If the HTTP body is an array, `body` is that array.
+
+A database select stores `rows` and `rowCount`. An insert, update, or delete stores `updateCount`. A stored procedure stores `out` parameters and any result-set `rows`.
+
+A script stores `exitCode`, `stdout`, `stderr`, and parsed JSON under `output`.
+
+An Active Directory search stores `entries`, `count`, and `first`.
+
+A `forEach` step stores `count`, `completed`, and `results`.
 
 ### Example chain
 
@@ -154,9 +216,16 @@ Put the steps in `config/workflows.json`, or POST them to `/api/workflows`:
 
 Here call 1 input is `input.orderId`. Call 2 input is the customer id returned by call 1. Call 3 input is the run’s order id plus the email returned by call 2.
 
-### Authentication types
+## Connections and authentication
 
 Authentication lives on the **connection**, not on each step. Every step that uses that `connectionId` gets the same auth.
+
+| Kind | Auth |
+| --- | --- |
+| `rest` | `auth.type`: `none`, `basic`, `bearer`, `apiKey`, `custom`, `oauth2ClientCredentials` |
+| `mysql`, `sqlserver`, `snowflake` | `username` and `password`. Snowflake can also use `account`, `warehouse`, `role`, and `privateKey`. |
+| `ad` | JNDI bind with `bindDn` or `username`, plus `password` |
+| `script` | Local runtime only: `bash` or `powershell` |
 
 Create a REST connection:
 
@@ -225,7 +294,31 @@ curl -s http://127.0.0.1:43147/api/connections -H 'Content-Type: application/jso
 }
 ```
 
-Database connections do not use those REST auth types. They use username and password. Snowflake can also use account, warehouse, role, and private key. Create a MySQL, SQL Server, or Snowflake connection with `"kind": "mysql"`, `"sqlserver"`, or `"snowflake"`.
+REST connection fields: `baseUrl`, `auth`, `defaultHeaders`, `defaultQuery`, `timeoutMs`, `healthPath`.
+
+### Database connections
+
+```json
+{
+  "id": "orders-mysql",
+  "kind": "mysql",
+  "config": {
+    "host": "127.0.0.1",
+    "port": 3306,
+    "database": "orders",
+    "username": "orders_app",
+    "password": "replace-me",
+    "ssl": false,
+    "timeoutMs": 10000
+  }
+}
+```
+
+SQL Server uses `"kind": "sqlserver"` or `"mssql"`, default port `1433`, and `ssl` defaulting to true. Snowflake uses `"kind": "snowflake"` with `account`, `warehouse`, `database`, `schema`, `role`, `username`, and `password` or `privateKey`. Any database connection can also set a full `jdbcUrl`.
+
+Test a saved connection with `POST /api/connections/{id}/test`.
+
+### Active Directory connections
 
 Active Directory uses JNDI bind credentials on the connection. `"kind": "ad"`, `"jndi"`, or `"ldap"` all create an AD connection. The saved kind is `ad`.
 
@@ -263,82 +356,17 @@ Active Directory uses JNDI bind credentials on the connection. `"kind": "ad"`, `
 
 Test a saved AD connection with `POST /api/connections/corp-ad/test`. The test binds and, when `baseDn` is set, reads that entry.
 
-### Other step inputs
+## Step types
 
-REST step fields: `method`, `path`, `query`, `headers`, `body`, `contentType`, `timeoutMs`, `failOnEmpty`.
+Common step fields: `id`, `type`, `connectionId`, `when`, `timeoutMs`, `failOnEmpty`, `continueOnError`, and `resilience`.
 
-### Empty results
+### REST
 
-Some APIs return HTTP 200 with an empty array. By default that is a successful step. Set `failOnEmpty` on the step when an empty result should fail the run, retry, and stay at that checkpoint.
+REST step fields: `method`, `path`, `query`, `headers`, `body`, `contentType`, `timeoutMs`, `acceptErrorStatus`, `failOnEmpty`.
 
-```json
-{
-  "id": "search",
-  "type": "rest",
-  "connectionId": "local-mock",
-  "method": "GET",
-  "path": "/mock/search",
-  "query": { "q": "{{input.q}}" },
-  "failOnEmpty": true
-}
-```
+`body` can be an object, an array, or a template that resolves to either. By default, a status outside 200-299 fails the step. Set `"acceptErrorStatus": true` to keep that response as a successful step.
 
-`failOnEmpty: true` looks for an array on the step output: the body itself, then `body.value`, `body.items`, `body.data`, `rows`, `entries`, or `output`. Point at a nested array when needed:
-
-```json
-"failOnEmpty": { "path": "body.items", "minCount": 1 }
-```
-
-You can also pass a path string, such as `"failOnEmpty": "rows"` for a database select or `"failOnEmpty": "entries"` for an Active Directory search. An empty array fails the step with `Empty result at body` (or the configured path). The HTTP 200 payload is still stored on the failed step. Resume reruns only that failed step.
-
-### Array responses
-
-A REST body, database `rows`, or Active Directory `entries` can be an array. Later steps can:
-
-- keep the whole array: `"body": "{{steps.search.body}}"`
-- read one element: `{{steps.search.body.0.id}}` or `{{steps.findCustomer.rows.0.email}}`
-- run the next calls once per item with `forEach`
-
-```json
-{
-  "id": "notifyEach",
-  "forEach": "{{steps.search.body}}",
-  "as": "person",
-  "steps": [
-    {
-      "id": "notify",
-      "type": "rest",
-      "connectionId": "local-mock",
-      "method": "POST",
-      "path": "/mock/shipments",
-      "body": {
-        "orderId": "{{person.id}}",
-        "customerEmail": "{{person.name}}"
-      }
-    }
-  ]
-}
-```
-
-Inside the loop, `{{item}}` and `{{index}}` are also available. `as` sets the item name, here `person`. The `forEach` step stores `count`, `completed`, and `results`. Each result keeps that item and the inner step outputs, so a later step can read `{{steps.notifyEach.results.0.steps.notify.body.shipmentId}}`.
-
-If a `forEach` run fails or pauses, resume continues from the unfinished item and skips inner steps that already succeeded. Set `failOnEmpty: true` on the `forEach` step to fail when the array is empty.
-
-The sample workflow `array-notify` searches `/mock/search?q=all`, then posts one shipment per result:
-
-```bash
-curl -s http://127.0.0.1:43147/api/workflows/array-notify/runs \
-  -H 'Content-Type: application/json' \
-  -d '{ "action": "start", "input": { "q": "all" } }'
-```
-
-The sample workflow `empty-search` fails when `/mock/search` returns `[]`:
-
-```bash
-curl -s http://127.0.0.1:43147/api/workflows/empty-search/runs \
-  -H 'Content-Type: application/json' \
-  -d '{ "action": "start", "input": { "q": "missing" } }'
-```
+### Database
 
 Database table step: `operation: "table"` with `action` `select`, `insert`, `update`, or `delete`, plus `name`, optional `schema`, `columns`, `where`, `values`, and `limit`. `update` and `delete` require `where`.
 
@@ -359,6 +387,8 @@ Table read:
 }
 ```
 
+`where` can be an object of equality checks, or an array of clauses with `column`, `op`, and `value`. Supported operators: `=`, `!=`, `>`, `<`, `>=`, `<=`, `like`, and `in`. An `in` value is an array.
+
 Stored procedure step: `operation: "procedure"` with `name`, optional `schema`, and `parameters` using `mode` `IN`, `OUT`, or `INOUT`.
 
 ```json
@@ -378,7 +408,7 @@ Stored procedure step: `operation: "procedure"` with `name`, optional `schema`, 
 }
 ```
 
-Snowflake uses the same table and procedure shapes with `"type": "snowflake"`.
+Snowflake uses the same table and procedure shapes with `"type": "snowflake"`. Parameterized SQL uses `operation: "query"` or `"execute"` with `sql` and `params`.
 
 ### Active Directory JNDI steps
 
@@ -387,8 +417,6 @@ An AD step uses `"type": "ad"`, `"jndi"`, or `"ldap"` and a `connectionId` that 
 The Java connector is `com.chainline.connector.JndiConnector`. It opens a JNDI `DirContext` with `com.sun.jndi.ldap.LdapCtxFactory`, runs the operation, and returns JSON for later steps. `com.chainline.connector.LdapFilters` builds and escapes search filters.
 
 #### Search
-
-Search a user and use the result in the next call:
 
 ```json
 {
@@ -445,7 +473,7 @@ A search stores this shape:
 }
 ```
 
-The next step can read `{{steps.findUser.first.attributes.mail}}` or `{{steps.findUser.entries.0.dn}}`. A single-valued attribute is stored as a string. A multi-valued attribute is stored as an array.
+The next step can read `{{steps.findUser.first.attributes.mail}}` or `{{steps.findUser.entries.0.dn}}`. A single-valued attribute is stored as a string. A multi-valued attribute is stored as an array. Use `forEach` with `"forEach": "{{steps.findUser.entries}}"` to process every match.
 
 #### Filters
 
@@ -502,8 +530,6 @@ Lookup stores `{ "dn": "...", "attributes": { ... } }`.
 
 #### Add, modify, delete, and compare
 
-Add an entry:
-
 ```json
 {
   "id": "createUser",
@@ -536,42 +562,11 @@ Modify attributes with `operation` `add`, `replace`, or `remove`:
 }
 ```
 
-Delete and compare use `dn`. Compare also needs `attribute` and `value`:
-
-```json
-{
-  "id": "checkMail",
-  "type": "ad",
-  "connectionId": "corp-ad",
-  "operation": "compare",
-  "dn": "CN=Riley Chen,OU=Users,DC=examplecorp,DC=com",
-  "attribute": "mail",
-  "value": "riley.chen@examplecorp.com"
-}
-```
-
-Add stores `created: true`. Modify stores `modified: true`. Delete stores `deleted: true`. Compare stores `matched: true` or `false`.
-
-#### Sample AD chain
-
-The sample workflow `ad-user-lookup` searches Active Directory, then posts the returned mail address to the mock REST API:
-
-| Step | Call | Input | Output used later |
-| --- | --- | --- | --- |
-| `findUser` | AD search | `sAMAccountName` = `{{input.username}}` | `steps.findUser.first.attributes.mail` |
-| `notify` | REST POST | `customerEmail` from the AD search | shipment response |
-
-Set a real host and password on `corp-ad`, then start the sample:
-
-```bash
-curl -s http://127.0.0.1:43147/api/workflows/ad-user-lookup/runs \
-  -H 'Content-Type: application/json' \
-  -d '{ "action": "start", "input": { "username": "riley.chen" } }'
-```
+Delete and compare use `dn`. Compare also needs `attribute` and `value`. Add stores `created: true`. Modify stores `modified: true`. Delete stores `deleted: true`. Compare stores `matched: true` or `false`.
 
 ### Script steps
 
-A script step uses `scriptId` and `args`. The script receives JSON on stdin:
+A script step uses `scriptId` and `args`. Create a script with `runtime` `bash` or `powershell`, `source`, and optional `timeoutMs`. The script receives JSON on stdin:
 
 ```json
 {
@@ -581,11 +576,134 @@ A script step uses `scriptId` and `args`. The script receives JSON on stdin:
 }
 ```
 
-### Pause and resume
+Print JSON on stdout when a later step should read `{{steps.buildShipment.output.orderId}}`. A non-zero exit code fails the step.
 
-Pause and resume are request-body actions. Put `action` in the JSON body. Do not put pause or resume in the URL.
+## Empty results
 
-A run status is `running`, `paused`, `failed`, or `succeeded`. After every successful step the run stores a checkpoint: completed step outputs stay in `context.steps`, and `currentStepId` names the next step. Resume skips steps that already succeeded and continues from the paused or failed step.
+Some APIs return HTTP 200 with an empty array. By default that is a successful step. Set `failOnEmpty` on the step when an empty result should fail the run, retry, and stay at that checkpoint.
+
+```json
+{
+  "id": "search",
+  "type": "rest",
+  "connectionId": "local-mock",
+  "method": "GET",
+  "path": "/mock/search",
+  "query": { "q": "{{input.q}}" },
+  "failOnEmpty": true
+}
+```
+
+`failOnEmpty: true` looks for an array on the step output: the body itself, then `body.value`, `body.items`, `body.data`, `rows`, `entries`, or `output`. Point at a nested array when needed:
+
+```json
+"failOnEmpty": { "path": "body.items", "minCount": 1 }
+```
+
+You can also pass a path string, such as `"failOnEmpty": "rows"` for a database select or `"failOnEmpty": "entries"` for an Active Directory search. An empty array fails the step with `Empty result at body` (or the configured path). The HTTP 200 payload is still stored on the failed step. Resume reruns only that failed step.
+
+The sample workflow `empty-search` fails when `/mock/search` returns `[]`:
+
+```bash
+curl -s http://127.0.0.1:43147/api/workflows/empty-search/runs \
+  -H 'Content-Type: application/json' \
+  -d '{ "action": "start", "input": { "q": "missing" } }'
+```
+
+## Array responses and forEach
+
+A REST body, database `rows`, or Active Directory `entries` can be an array. Later steps can:
+
+- keep the whole array: `"body": "{{steps.search.body}}"`
+- read one element: `{{steps.search.body.0.id}}` or `{{steps.findCustomer.rows.0.email}}`
+- run the next calls once per item with `forEach`
+
+```json
+{
+  "id": "notifyEach",
+  "forEach": "{{steps.search.body}}",
+  "as": "person",
+  "steps": [
+    {
+      "id": "notify",
+      "type": "rest",
+      "connectionId": "local-mock",
+      "method": "POST",
+      "path": "/mock/shipments",
+      "body": {
+        "orderId": "{{person.id}}",
+        "customerEmail": "{{person.name}}"
+      }
+    }
+  ]
+}
+```
+
+Inside the loop, `{{item}}` and `{{index}}` are also available. `as` sets the item name, here `person`. Inner steps can also read earlier top-level outputs such as `{{steps.search.body.0.id}}`.
+
+The `forEach` step stores:
+
+```json
+{
+  "count": 2,
+  "completed": 2,
+  "results": [
+    {
+      "index": 0,
+      "item": { "id": "riley.chen", "name": "Riley Chen" },
+      "steps": {
+        "notify": { "body": { "shipmentId": "shp-riley.chen" } }
+      }
+    }
+  ]
+}
+```
+
+A later step can read `{{steps.notifyEach.results.0.steps.notify.body.shipmentId}}`. Inner step runs are also stored on the run as `notifyEach[0].notify`.
+
+If a `forEach` run fails or pauses, resume continues from the unfinished item and skips inner steps that already succeeded. Set `failOnEmpty: true` on the `forEach` step to fail when the array is empty. `when` can skip the whole loop.
+
+The sample workflow `array-notify` searches `/mock/search?q=all`, then posts one shipment per result:
+
+```bash
+curl -s http://127.0.0.1:43147/api/workflows/array-notify/runs \
+  -H 'Content-Type: application/json' \
+  -d '{ "action": "start", "input": { "q": "all" } }'
+```
+
+## Conditions, retries, and circuit breaking
+
+Skip a step when `when` is false:
+
+```json
+"when": { "path": "input.notify", "equals": "yes" }
+```
+
+```json
+"when": { "path": "steps.search.body.0.id", "truthy": true }
+```
+
+Workflow-level or step-level `resilience` controls retries:
+
+```json
+"resilience": {
+  "maxAttempts": 3,
+  "backoffMs": 200,
+  "backoffMultiplier": 2
+}
+```
+
+Defaults are 3 attempts, 400 ms backoff, and a 2.0 multiplier. Each connection also has a circuit breaker: after 5 failures it opens for 30 seconds.
+
+Set `"continueOnError": true` to store the failed output and continue with the next step.
+
+A start request can include `"idempotencyKey": "order-1001"`. A second start with the same key returns the existing run.
+
+## Pause and resume
+
+Pause and resume are request-body actions. Put `action` in the JSON body.
+
+A run status is `running`, `paused`, `failed`, or `succeeded`. After every successful step the run stores a checkpoint: completed step outputs stay in `context.steps`, and `currentStepId` names the next step. Resume skips steps that already succeeded and continues from the paused or failed step. For `forEach`, resume continues from the unfinished item.
 
 Start a run from the body. Omit `async`, or set it to `false`, to wait for the run to finish. Set `"async": true` when you want the start call to return immediately so another request can pause the run.
 
@@ -663,7 +781,12 @@ curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
 
 The sample workflow `resume-gate` fails while the mock gate is closed. Close the gate, start the workflow, open the gate, then resume from the body. Resume reruns only `passGate`.
 
-### Audit and secret trimming
+```bash
+curl -s -X POST http://127.0.0.1:43147/mock/gate/close
+curl -s -X POST http://127.0.0.1:43147/mock/gate/open
+```
+
+## Audit and secret trimming
 
 Every run writes an audit trail to the database and to the application log. Read it with:
 
@@ -683,7 +806,36 @@ Security-related values are trimmed before they are stored in the audit log, wri
 
 The engine still keeps the full checkpoint internally so pause and resume can continue the same run.
 
-The sample MySQL, SQL Server, Snowflake, and Active Directory connections are templates. Set real hosts and passwords before running those workflows. The fulfillment, retry, and resume samples use the built-in mock REST endpoints and a local bash script. `ad-user-lookup` runs against the directory configured on `corp-ad`.
+## Sample workflows
+
+| Workflow | What it shows | Needs |
+| --- | --- | --- |
+| `fulfill-order` | REST → REST → script → REST, with mapped inputs | Built-in mocks |
+| `retry-unstable` | Automatic retries | Built-in mocks |
+| `resume-gate` | Failure checkpoint and body resume | Built-in mocks |
+| `empty-search` | HTTP 200 with `[]` treated as failure | Built-in mocks |
+| `array-notify` | Array mapping and `forEach` | Built-in mocks |
+| `ad-user-lookup` | AD search, then REST | Real `corp-ad` host and password |
+| `mysql-table-lookup` | MySQL table select | Real `orders-mysql` password |
+| `sqlserver-procedure` | SQL Server stored procedure | Real `erp-sqlserver` password |
+| `snowflake-table-and-procedure` | Snowflake table read, then procedure | Real Snowflake settings |
+
+Built-in mock endpoints:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/mock/orders/{id}` | Sample order object |
+| GET | `/mock/customers/{id}` | Sample customer object |
+| GET | `/mock/search?q=` | Array search. `missing` returns `[]`. `all` returns two people. |
+| GET | `/mock/collections?count=` | Object with an `items` array |
+| POST | `/mock/shipments` | Creates a shipment from the request body |
+| GET | `/mock/unstable` | Fails twice, then succeeds |
+| GET | `/mock/slow` | Waits about 1.2 seconds |
+| GET | `/mock/gate` | Fails while the gate is closed |
+| POST | `/mock/gate/open` | Opens the gate |
+| POST | `/mock/gate/close` | Closes the gate |
+
+The sample MySQL, SQL Server, Snowflake, and Active Directory connections are templates. Set real hosts and passwords before running those workflows.
 
 ## API
 
