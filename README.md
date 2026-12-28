@@ -14,6 +14,8 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - [Empty results](#empty-results)
 - [Array responses and forEach](#array-responses-and-foreach)
 - [Control flow](#control-flow)
+- [If / else](#if--else)
+- [Switch](#switch)
 - [Data handling](#data-handling)
 - [Inbound triggers](#inbound-triggers)
 - [Caller response](#caller-response)
@@ -41,7 +43,7 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - Array responses and nested `forEach` over arrays
 - Optional `failOnEmpty` so HTTP 200 with an empty array can be tracked as a failed step
 - Webhook and schedule triggers
-- Optional caller response: HTTP 200 with `success`, `failure`, or another static value
+- Optional caller response: HTTP 200 with `success`, `failure`, a static value, or an `if`/`else` or `switch` body
 - Connection secrets resolved from environment variables such as `${ORDERS_MYSQL_PASSWORD}`
 - Checkpoints after every successful step
 - Pause and resume from the request body
@@ -100,7 +102,7 @@ A workflow definition looks like this:
 
 Optional definition fields: `resilience`, `trigger`, `compensate`, and `response`.
 
-Every step needs an `id`. Connector steps also need `type` and `connectionId`. Control-flow and data steps use `type` values such as `if`, `switch`, `parallel`, `workflow`, `map`, `paginate`, and `poll`. A `forEach` step needs `forEach` and nested `steps`.
+Every step needs an `id`. Connector steps also need `type` and `connectionId`. An `if`/`else` step can use `"type": "if"` or just `if` / `then` / `else`. A `switch` step can use `"type": "switch"` or just `switch` / `cases` / `default`. Other control-flow and data steps use `type` values such as `parallel`, `workflow`, `map`, `paginate`, and `poll`. A `forEach` step needs `forEach` and nested `steps`.
 
 ## Chaining and templates
 
@@ -133,6 +135,7 @@ You can mix any order: REST → Active Directory → MySQL → script → Snowfl
 | `{{steps.allRows.items.0.id}}` | First collected pagination item |
 | `{{item.id}}`, `{{index}}`, `{{person.id}}` | Current `forEach` item, index, or `as` alias |
 | `{{page.cursor}}`, `{{page.index}}`, `{{page.offset}}` | Current pagination page |
+| `{{run.status}}`, `{{run.error}}`, `{{run.id}}` | Run status, error, and id on a caller `response` |
 | `"{{steps.search.body}}"` | The whole array or object, when the template is the entire value |
 
 When `{{...}}` is the entire string, Chainline keeps the original JSON type: object, array, number, or boolean. When the template sits inside other text, such as `/orders/{{input.orderId}}`, the value is inserted as text.
@@ -543,8 +546,7 @@ An `if` step can update when that search finds a user and create when it does no
 ```json
 {
   "id": "upsertUser",
-  "type": "if",
-  "when": { "path": "steps.findUser.first.dn", "truthy": true },
+  "if": { "path": "steps.findUser.first.dn", "truthy": true },
   "then": [
     {
       "id": "updateUser",
@@ -787,6 +789,8 @@ Chainline supports `if`/`else` and `switch` as workflow steps. A step can branch
 
 ### If / else
 
+Use `if`/`else` when one path should update and the other should create, or when any later calls depend on a condition.
+
 ```json
 {
   "id": "upsert",
@@ -814,7 +818,13 @@ Chainline supports `if`/`else` and `switch` as workflow steps. A step can branch
 }
 ```
 
-`if` and `when` use the same rules as a skip condition. `"type": "if"` is optional when `then` or `else` is present. The unused branch is left out of the run.
+`if` and `when` use the same rules as a skip condition: `equals`, `notEquals`, `truthy`, and `exists`. `"type": "if"` is optional when `then` or `else` is present. You can also write `"type": "if"` with `"when"`. The unused branch is left out of the run.
+
+| Field | Purpose |
+| --- | --- |
+| `if` or `when` | Condition. True runs `then`. False runs `else`. |
+| `then` | Steps to run when the condition matches |
+| `else` | Steps to run when the condition does not match |
 
 The step output stores `branch` as `then` or `else`, plus the branch step results:
 
@@ -830,6 +840,8 @@ The step output stores `branch` as `then` or `else`, plus the branch step result
 Later steps can read `{{steps.updatePerson.body.shipmentId}}` or `{{steps.upsert.steps.updatePerson.body.shipmentId}}`. Inner runs are stored as `upsert.then.updatePerson`.
 
 ### Switch
+
+Use `switch` when one value should choose among several paths.
 
 ```json
 {
@@ -876,7 +888,13 @@ Later steps can read `{{steps.updatePerson.body.shipmentId}}` or `{{steps.upsert
 }
 ```
 
-`switch` or `on` can be a template such as `{{input.status}}` or a context path such as `input.status`. `"type": "switch"` is optional when `cases` is present. Cases are checked in order. A case matches `equals`, `in`, or `when`. If no case matches, `default` runs.
+| Field | Purpose |
+| --- | --- |
+| `switch` or `on` | Value to match. A template such as `{{input.status}}`, or a path such as `input.status` |
+| `cases` | Ordered list of matches. Each case uses `equals`, `in`, or `when`, plus `steps` |
+| `default` | Steps to run when no case matches |
+
+`"type": "switch"` is optional when `cases` is present. Cases are checked in order. If no case matches, `default` runs.
 
 The step output stores `on`, `branch`, and the chosen case steps. Later steps can read `{{steps.openPath.body.status}}` or `{{steps.route.steps.openPath.body.status}}`.
 
@@ -888,11 +906,15 @@ curl -s http://127.0.0.1:43147/api/workflows/if-else/runs \
   -d '{ "action": "start", "input": { "q": "riley.chen" } }'
 ```
 
+`q=riley.chen` takes `then` and creates shipment `shp-riley.chen`. `q=missing` takes `else` and creates shipment `shp-missing`. The run view stores `"branch": "then"` or `"branch": "else"` on `steps.upsert`.
+
 ```bash
 curl -s http://127.0.0.1:43147/api/workflows/switch-route/runs \
   -H 'Content-Type: application/json' \
   -d '{ "action": "start", "input": { "status": "open" } }'
 ```
+
+`switch-route` also maps the caller response: `open` returns `"success"`, `closed` or `done` returns `"closed"`, and any other status returns `"failure"`. All three still use HTTP 200.
 
 The sample `branch-and-switch` searches, updates or creates, then routes on `input.status`:
 
@@ -1191,7 +1213,9 @@ A workflow can also start on an interval:
 
 By default, start and resume return the full run view: run id, status, checkpoints, and step output. Add `response` on the workflow when the caller should get HTTP 200 and a short body instead.
 
-Return `success` or `failure`:
+The same mapping applies to `POST /api/workflows/{id}/runs`, `POST /api/hooks/{workflowId}`, and resume. Pause still returns the full run view. `GET /api/runs/{id}` still returns the full checkpoint, even when the start call returned a short body. `httpStatus` defaults to `200`.
+
+### If / else response
 
 ```json
 {
@@ -1199,8 +1223,9 @@ Return `success` or `failure`:
   "definition": {
     "response": {
       "httpStatus": 200,
-      "success": "success",
-      "failure": "failure"
+      "if": { "path": "run.status", "equals": "succeeded" },
+      "then": "success",
+      "else": "failure"
     },
     "steps": [
       {
@@ -1223,27 +1248,9 @@ curl -s -D - http://127.0.0.1:43147/api/workflows/static-response/runs \
   -d '{ "action": "start", "input": { "q": "riley.chen" } }'
 ```
 
-A successful run returns HTTP `200` and the JSON string `"success"`. A failed run still returns HTTP `200`, with `"failure"`. The same mapping applies to `POST /api/hooks/{workflowId}` and to resume.
+A successful run returns HTTP `200` and the JSON string `"success"`. A failed run still returns HTTP `200`, with `"failure"`.
 
-Always return one static value:
-
-```json
-"response": {
-  "httpStatus": 200,
-  "body": "accepted"
-}
-```
-
-The caller response can also use `if`/`else` or `switch`:
-
-```json
-"response": {
-  "httpStatus": 200,
-  "if": { "path": "run.status", "equals": "succeeded" },
-  "then": "success",
-  "else": "failure"
-}
-```
+### Switch response
 
 ```json
 "response": {
@@ -1257,7 +1264,26 @@ The caller response can also use `if`/`else` or `switch`:
 }
 ```
 
-`success`, `failure`, and `body` can also be an object. Templates can read the run input, step output, and run status:
+The sample `switch-route` uses this mapping.
+
+### Success, failure, or one static value
+
+```json
+"response": {
+  "httpStatus": 200,
+  "success": "success",
+  "failure": "failure"
+}
+```
+
+```json
+"response": {
+  "httpStatus": 200,
+  "body": "accepted"
+}
+```
+
+`success`, `failure`, `then`, `else`, `body`, and switch case bodies can also be objects. Templates can read the run input, step output, and run status:
 
 ```json
 "response": {
@@ -1267,9 +1293,7 @@ The caller response can also use `if`/`else` or `switch`:
 }
 ```
 
-`httpStatus` defaults to `200`. `GET /api/runs/{id}` still returns the full checkpoint, even when the start call returned a short body.
-
-The sample workflow `static-response` uses this mapping.
+The sample workflow `static-response` returns `success` or `failure` through `if`/`else`.
 
 ## Conditions, retries, and circuit breaking
 
@@ -1283,7 +1307,7 @@ Skip a step when `when` is false:
 "when": { "path": "steps.search.body.0.id", "truthy": true }
 ```
 
-`when` also accepts `notEquals` and `exists`. On an `if` step, `when` chooses the branch instead of skipping the step.
+`when` also accepts `notEquals` and `exists`. On an `if` step, `when` or `if` chooses the branch. See [If / else](#if--else) and [Switch](#switch).
 
 Workflow-level or step-level `resilience` controls retries:
 
@@ -1381,6 +1405,7 @@ curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
 | `{ "action": "resume" }` | `/api/runs/{runId}` | Resumes a paused or failed run |
 | `{ "action": "resume", "runId": "<runId>" }` | `/api/runs` or `/api/workflows/{workflowId}/runs` | Resumes the run named in the body |
 | `{ "action": "resume", "async": true }` | `/api/runs/{runId}` | Resumes and returns immediately |
+| `{ "action": "start", "input": { ... } }` | `/api/workflows/{workflowId}/runs` | If the workflow has `response`, returns that mapped body |
 
 The sample workflow `resume-gate` fails while the mock gate is closed. Close the gate, start the workflow, open the gate, then resume from the body. Resume reruns only `passGate`.
 
