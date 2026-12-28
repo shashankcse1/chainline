@@ -17,6 +17,7 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - Pause and resume from the request body
 - Resume of a paused or failed run that continues from the checkpoint and skips steps that already succeeded
 - Retries with backoff, timeouts, and a per-connection circuit breaker
+- Optional `failOnEmpty` so HTTP 200 with an empty array can be tracked as a failed step
 - An audit log for configuration changes, runs, step input and output, retries, pauses, and resumes, with secrets trimmed
 
 ## Run locally
@@ -263,7 +264,39 @@ Test a saved AD connection with `POST /api/connections/corp-ad/test`. The test b
 
 ### Other step inputs
 
-REST step fields: `method`, `path`, `query`, `headers`, `body`, `contentType`, `timeoutMs`.
+REST step fields: `method`, `path`, `query`, `headers`, `body`, `contentType`, `timeoutMs`, `failOnEmpty`.
+
+### Empty results
+
+Some APIs return HTTP 200 with an empty array. By default that is a successful step. Set `failOnEmpty` on the step when an empty result should fail the run, retry, and stay at that checkpoint.
+
+```json
+{
+  "id": "search",
+  "type": "rest",
+  "connectionId": "local-mock",
+  "method": "GET",
+  "path": "/mock/search",
+  "query": { "q": "{{input.q}}" },
+  "failOnEmpty": true
+}
+```
+
+`failOnEmpty: true` looks for an array on the step output: the body itself, then `body.value`, `body.items`, `body.data`, `rows`, `entries`, or `output`. Point at a nested array when needed:
+
+```json
+"failOnEmpty": { "path": "body.items", "minCount": 1 }
+```
+
+You can also pass a path string, such as `"failOnEmpty": "rows"` for a database select or `"failOnEmpty": "entries"` for an Active Directory search. An empty array fails the step with `Empty result at body` (or the configured path). The HTTP 200 payload is still stored on the failed step. Resume reruns only that failed step.
+
+The sample workflow `empty-search` fails when `/mock/search` returns `[]`:
+
+```bash
+curl -s http://127.0.0.1:43147/api/workflows/empty-search/runs \
+  -H 'Content-Type: application/json' \
+  -d '{ "action": "start", "input": { "q": "missing" } }'
+```
 
 Database table step: `operation: "table"` with `action` `select`, `insert`, `update`, or `delete`, plus `name`, optional `schema`, `columns`, `where`, `values`, and `limit`. `update` and `delete` require `where`.
 

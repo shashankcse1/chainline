@@ -3,6 +3,7 @@ package com.chainline.api;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -31,6 +32,27 @@ public class MockController {
         order.put("total", 128.4);
         order.putArray("items").addObject().put("sku", "SKU-22").put("qty", 2);
         return order;
+    }
+
+    @GetMapping("/search")
+    public List<ObjectNode> search(@RequestParam(defaultValue = "") String q) {
+        if (q.isBlank() || "missing".equals(q)) {
+            return List.of();
+        }
+        ObjectNode match = JsonNodeFactory.instance.objectNode();
+        match.put("id", q);
+        match.put("name", "Riley Chen");
+        return List.of(match);
+    }
+
+    @GetMapping("/collections")
+    public ObjectNode collections(@RequestParam(defaultValue = "0") int count) {
+        ObjectNode body = JsonNodeFactory.instance.objectNode();
+        var items = body.putArray("items");
+        for (int i = 0; i < count; i++) {
+            items.addObject().put("id", "item-" + (i + 1));
+        }
+        return body;
     }
 
     @GetMapping("/customers/{id}")

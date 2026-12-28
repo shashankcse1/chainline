@@ -217,5 +217,24 @@
         }
       ]
     }
+  },
+  {
+    "id": "empty-search",
+    "name": "Fail when search returns no rows",
+    "description": "Treats HTTP 200 with an empty array as a failed step.",
+    "definition": {
+      "resilience": { "maxAttempts": 1 },
+      "steps": [
+        {
+          "id": "search",
+          "type": "rest",
+          "connectionId": "local-mock",
+          "method": "GET",
+          "path": "/mock/search",
+          "query": { "q": "{{input.q}}" },
+          "failOnEmpty": true
+        }
+      ]
+    }
   }
 ]

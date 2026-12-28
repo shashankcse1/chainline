@@ -271,10 +271,14 @@ public class ChainEngine {
                         circuitBreaker.beforeCall(connectionId);
                     }
                     last = invoke(resolvedStep, context);
-                    if (last.success()) {
+                    boolean transportOk = last.success();
+                    if (transportOk) {
                         if (connectionId != null) {
                             circuitBreaker.onSuccess(connectionId);
                         }
+                        last = EmptyResultGuard.apply(resolvedStep, last, templates);
+                    }
+                    if (last.success()) {
                         Instant finished = Instant.now();
                         saveStep(run.getId(), stepId, "succeeded", attempt, resolvedStep, last.output(), null, started, finished);
                         stepOutputs.set(stepId, last.output() == null ? jsons.mapper().nullNode() : last.output());
@@ -285,7 +289,7 @@ public class ChainEngine {
                         audit.record("step.succeed", "step", stepId, run.getId(), stepDetail(resolvedStep, last.output(), null, attempt));
                         break;
                     }
-                    if (connectionId != null) {
+                    if (connectionId != null && !transportOk) {
                         circuitBreaker.onFailure(connectionId);
                     }
                 } catch (ApiException ex) {

@@ -156,6 +156,54 @@ class ChainEngineTest {
     }
 
     @Test
+    void treatsHttp200EmptyArrayAsFailureWhenConfigured() throws Exception {
+        post("/api/connections", """
+                {
+                  "id": "empty-mock",
+                  "name": "Empty mock",
+                  "kind": "rest",
+                  "config": { "baseUrl": "http://127.0.0.1:%d", "auth": { "type": "none" } }
+                }
+                """.formatted(port));
+        post("/api/workflows", """
+                {
+                  "id": "empty-chain",
+                  "name": "Empty chain",
+                  "definition": {
+                    "resilience": { "maxAttempts": 1, "backoffMs": 10 },
+                    "steps": [
+                      {
+                        "id": "search",
+                        "type": "rest",
+                        "connectionId": "empty-mock",
+                        "method": "GET",
+                        "path": "/mock/search",
+                        "query": { "q": "{{input.q}}" },
+                        "failOnEmpty": true
+                      }
+                    ]
+                  }
+                }
+                """);
+
+        JsonNode empty = post("/api/workflows/empty-chain/runs", """
+                { "action": "start", "input": { "q": "missing" } }
+                """);
+        assertEquals("failed", empty.path("status").asText());
+        assertEquals("search", empty.path("failedStepId").asText());
+        assertEquals("Empty result at body", empty.path("error").asText());
+        assertEquals(200, empty.path("steps").get(0).path("output").path("status").asInt());
+        assertTrue(empty.path("steps").get(0).path("output").path("body").isArray());
+        assertEquals(0, empty.path("steps").get(0).path("output").path("body").size());
+
+        JsonNode found = post("/api/workflows/empty-chain/runs", """
+                { "action": "start", "input": { "q": "riley.chen" } }
+                """);
+        assertEquals("succeeded", found.path("status").asText());
+        assertEquals("Riley Chen", found.path("context").path("steps").path("search").path("body").get(0).path("name").asText());
+    }
+
+    @Test
     void auditsStepInputAndOutputAndRedactsSecrets() throws Exception {
         post("/api/connections", """
                 {
