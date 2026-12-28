@@ -16,7 +16,7 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - Pause and resume from the request body
 - Resume of a paused or failed run that continues from the checkpoint and skips steps that already succeeded
 - Retries with backoff, timeouts, and a per-connection circuit breaker
-- An audit log for configuration changes, runs, retries, pauses, and resumes
+- An audit log for configuration changes, runs, step input and output, retries, pauses, and resumes, with secrets trimmed
 
 ## Run locally
 
@@ -359,6 +359,26 @@ curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
 | `{ "action": "resume", "async": true }` | `/api/runs/{runId}` | Resumes and returns immediately |
 
 The sample workflow `resume-gate` fails while the mock gate is closed. Close the gate, start the workflow, open the gate, then resume from the body. Resume reruns only `passGate`.
+
+### Audit and secret trimming
+
+Every run writes an audit trail to the database and to the application log. Read it with:
+
+```bash
+curl -s http://127.0.0.1:43147/api/audit/runs/<runId>
+```
+
+The trail includes:
+
+- `run.start` with the run input
+- `step.start` with the resolved step input
+- `step.succeed`, `step.fail`, `step.retry`, `step.skip`, and `step.continue` with input and output
+- `run.pause`, `run.paused`, `run.resume`, `run.succeed`, and `run.fail`
+- connection, script, and workflow create, update, delete, and test events
+
+Security-related values are trimmed before they are stored in the audit log, written to the application log, or returned by the run and audit APIs. That includes passwords, tokens, client secrets, private keys, API keys, cookies, and `Authorization` headers. A trimmed field is returned as an empty string with a matching `*Set: true` flag. Business fields such as `orderId` stay visible.
+
+The engine still keeps the full checkpoint internally so pause and resume can continue the same run.
 
 The sample MySQL, SQL Server, and Snowflake connections are templates. Set real hosts and passwords before running those workflows. The fulfillment, retry, and resume samples use the built-in mock REST endpoints and a local bash script.
 

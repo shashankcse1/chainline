@@ -9,6 +9,7 @@ import com.chainline.connector.ScriptConnector;
 import com.chainline.connector.StepResult;
 import com.chainline.domain.Ids;
 import com.chainline.domain.Jsons;
+import com.chainline.domain.SecretRedactor;
 import com.chainline.store.ConnectionEntity;
 import com.chainline.store.RunEntity;
 import com.chainline.store.RunRepository;
@@ -40,6 +41,7 @@ public class ChainEngine {
     private final ScriptConnector scriptConnector;
     private final CircuitBreaker circuitBreaker;
     private final AuditService audit;
+    private final SecretRedactor redactor;
     private final ChainlineProperties properties;
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final Set<String> activeRuns = ConcurrentHashMap.newKeySet();
@@ -55,6 +57,7 @@ public class ChainEngine {
             ScriptConnector scriptConnector,
             CircuitBreaker circuitBreaker,
             AuditService audit,
+            SecretRedactor redactor,
             ChainlineProperties properties) {
         this.catalog = catalog;
         this.runs = runs;
@@ -66,6 +69,7 @@ public class ChainEngine {
         this.scriptConnector = scriptConnector;
         this.circuitBreaker = circuitBreaker;
         this.audit = audit;
+        this.redactor = redactor;
         this.properties = properties;
     }
 
@@ -121,7 +125,10 @@ public class ChainEngine {
         run.setIdempotencyKey(idempotencyKey == null || idempotencyKey.isBlank() ? null : idempotencyKey);
         run.setStartedAt(Instant.now());
         runs.save(run);
-        audit.record("run.start", "run", run.getId(), run.getId(), Map.of("workflowId", workflowId));
+        ObjectNode startDetail = jsons.mapper().createObjectNode();
+        startDetail.put("workflowId", workflowId);
+        startDetail.set("input", input);
+        audit.record("run.start", "run", run.getId(), run.getId(), startDetail);
         return launch(run, workflow, false, request.path("async").asBoolean(false));
     }
 
@@ -239,9 +246,11 @@ public class ChainEngine {
             JsonNode resolvedStep = templates.resolve(step, context);
             if (!conditionPasses(resolvedStep.path("when"), context)) {
                 saveStep(run.getId(), stepId, "skipped", 0, resolvedStep, jsons.mapper().createObjectNode(), null, Instant.now(), Instant.now());
-                audit.record("step.skip", "step", stepId, run.getId(), Map.of());
+                audit.record("step.skip", "step", stepId, run.getId(), stepDetail(resolvedStep, jsons.mapper().createObjectNode(), null, 0));
                 continue;
             }
+
+            audit.record("step.start", "step", stepId, run.getId(), stepDetail(resolvedStep, null, null, 0));
 
             JsonNode resilience = mergeResilience(definition.path("resilience"), resolvedStep.path("resilience"));
             int maxAttempts = resilience.path("maxAttempts").asInt(properties.getDefaultMaxAttempts());
@@ -268,7 +277,7 @@ public class ChainEngine {
                         run.setContextJson(jsons.write(context));
                         run.setFailedStepId(null);
                         saveRun(run);
-                        audit.record("step.succeed", "step", stepId, run.getId(), Map.of("attempt", attempt));
+                        audit.record("step.succeed", "step", stepId, run.getId(), stepDetail(resolvedStep, last.output(), null, attempt));
                         break;
                     }
                     if (connectionId != null) {
@@ -285,7 +294,7 @@ public class ChainEngine {
                         circuitBreaker.onFailure(connectionId);
                     }
                 }
-                audit.record("step.retry", "step", stepId, run.getId(), Map.of("attempt", attempt, "error", String.valueOf(last.error())));
+                audit.record("step.retry", "step", stepId, run.getId(), stepDetail(resolvedStep, last.output(), last.error(), attempt));
                 if (attempt < maxAttempts) {
                     sleep(Math.round(backoffMs * Math.pow(multiplier, attempt - 1)));
                 }
@@ -299,9 +308,10 @@ public class ChainEngine {
                     context.set("steps", stepOutputs);
                     run.setContextJson(jsons.write(context));
                     saveRun(run);
-                    audit.record("step.continue", "step", stepId, run.getId(), Map.of("error", String.valueOf(last.error())));
+                    audit.record("step.continue", "step", stepId, run.getId(), stepDetail(resolvedStep, last.output(), last.error(), maxAttempts));
                     continue;
                 }
+                audit.record("step.fail", "step", stepId, run.getId(), stepDetail(resolvedStep, last.output(), last.error(), maxAttempts));
                 failRun(run, stepId, last.error());
                 return;
             }
@@ -313,7 +323,9 @@ public class ChainEngine {
         run.setFinishedAt(Instant.now());
         run.setContextJson(jsons.write(context));
         saveRun(run);
-        audit.record("run.succeed", "run", run.getId(), run.getId(), Map.of());
+        ObjectNode succeedDetail = jsons.mapper().createObjectNode();
+        succeedDetail.set("output", context);
+        audit.record("run.succeed", "run", run.getId(), run.getId(), succeedDetail);
     }
 
     private StepResult invoke(JsonNode step, JsonNode context) {
@@ -443,8 +455,8 @@ public class ChainEngine {
         view.put("id", run.getId());
         view.put("workflowId", run.getWorkflowId());
         view.put("status", run.getStatus());
-        view.set("input", jsons.read(run.getInputJson()));
-        view.set("context", jsons.read(run.getContextJson()));
+        view.set("input", redactor.redactPayload(jsons.read(run.getInputJson())));
+        view.set("context", redactor.redactPayload(jsons.read(run.getContextJson())));
         view.put("currentStepId", run.getCurrentStepId());
         view.put("failedStepId", run.getFailedStepId());
         view.put("attempt", run.getAttempt());
@@ -460,12 +472,29 @@ public class ChainEngine {
             item.put("stepId", step.getStepId());
             item.put("status", step.getStatus());
             item.put("attempt", step.getAttempt());
-            item.set("input", jsons.read(step.getInputJson()));
-            item.set("output", jsons.read(step.getOutputJson()));
+            item.set("input", redactor.redactPayload(jsons.read(step.getInputJson())));
+            item.set("output", redactor.redactPayload(jsons.read(step.getOutputJson())));
             item.put("error", step.getError());
             item.put("durationMs", step.getDurationMs() == null ? 0 : step.getDurationMs());
         });
         return view;
+    }
+
+    private ObjectNode stepDetail(JsonNode input, JsonNode output, String error, int attempt) {
+        ObjectNode detail = jsons.mapper().createObjectNode();
+        if (attempt > 0) {
+            detail.put("attempt", attempt);
+        }
+        if (input != null) {
+            detail.set("input", input);
+        }
+        if (output != null) {
+            detail.set("output", output);
+        }
+        if (error != null) {
+            detail.put("error", error);
+        }
+        return detail;
     }
 
     private void sleep(long ms) {

@@ -1,6 +1,7 @@
 package com.chainline;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -152,6 +153,57 @@ class ChainEngineTest {
                 """.formatted(started.path("id").asText()));
         assertEquals("succeeded", resumed.path("status").asText());
         assertEquals("1001", resumed.path("context").path("steps").path("fetchOrder").path("body").path("id").asText());
+    }
+
+    @Test
+    void auditsStepInputAndOutputAndRedactsSecrets() throws Exception {
+        post("/api/connections", """
+                {
+                  "id": "audit-mock",
+                  "name": "Audit mock",
+                  "kind": "rest",
+                  "config": {
+                    "baseUrl": "http://127.0.0.1:%d",
+                    "auth": { "type": "bearer", "token": "super-secret-token" }
+                  }
+                }
+                """.formatted(port));
+        post("/api/workflows", """
+                {
+                  "id": "audit-chain",
+                  "name": "Audit chain",
+                  "definition": {
+                    "steps": [
+                      {
+                        "id": "fetchOrder",
+                        "type": "rest",
+                        "connectionId": "audit-mock",
+                        "method": "GET",
+                        "path": "/mock/orders/{{input.orderId}}",
+                        "headers": { "Authorization": "Bearer step-secret", "X-Trace": "trace-1" }
+                      }
+                    ]
+                  }
+                }
+                """);
+
+        JsonNode run = post("/api/workflows/audit-chain/runs", """
+                { "action": "start", "input": { "orderId": "1001", "password": "run-secret" } }
+                """);
+        assertEquals("succeeded", run.path("status").asText());
+        assertEquals("", run.path("input").path("password").asText());
+        assertFalse(run.toString().contains("run-secret"));
+        assertFalse(run.toString().contains("step-secret"));
+        assertEquals("trace-1", run.path("steps").get(0).path("input").path("headers").path("X-Trace").asText());
+
+        JsonNode audit = mapper.readTree(rest.getForObject("/api/audit/runs/" + run.path("id").asText(), String.class));
+        String auditText = audit.toString();
+        assertTrue(auditText.contains("step.start"));
+        assertTrue(auditText.contains("step.succeed"));
+        assertTrue(auditText.contains("\"orderId\":\"1001\"") || auditText.contains("\"orderId\": \"1001\""));
+        assertFalse(auditText.contains("run-secret"));
+        assertFalse(auditText.contains("step-secret"));
+        assertFalse(auditText.contains("super-secret-token"));
     }
 
     private JsonNode waitForStatus(String runId, String status) throws Exception {

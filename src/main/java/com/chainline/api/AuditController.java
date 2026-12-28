@@ -1,6 +1,7 @@
 package com.chainline.api;
 
 import com.chainline.domain.Jsons;
+import com.chainline.domain.SecretRedactor;
 import com.chainline.store.AuditEventRepository;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.List;
@@ -14,10 +15,12 @@ import org.springframework.web.bind.annotation.RestController;
 public class AuditController {
     private final AuditEventRepository repository;
     private final Jsons jsons;
+    private final SecretRedactor redactor;
 
-    public AuditController(AuditEventRepository repository, Jsons jsons) {
+    public AuditController(AuditEventRepository repository, Jsons jsons, SecretRedactor redactor) {
         this.repository = repository;
         this.jsons = jsons;
+        this.redactor = redactor;
     }
 
     @GetMapping
@@ -39,7 +42,7 @@ public class AuditController {
         node.put("entityType", event.getEntityType());
         node.put("entityId", event.getEntityId());
         node.put("runId", event.getRunId());
-        node.set("detail", jsons.read(event.getDetailJson()));
+        node.set("detail", redactor.redactPayload(jsons.read(event.getDetailJson())));
         return node;
     }
 }
