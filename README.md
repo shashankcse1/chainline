@@ -100,7 +100,7 @@ A REST step stores this shape:
 }
 ```
 
-Call 2 reads `steps.fetchOrder.body.customerId`. A database select stores `rows`, so the next step can use `{{steps.findCustomer.rows.0.email}}`. A script stores parsed stdout under `output`.
+Call 2 reads `steps.fetchOrder.body.customerId`. A database select stores `rows`, so the next step can use `{{steps.findCustomer.rows.0.email}}`. A script stores parsed stdout under `output`. An Active Directory search stores `entries`, `count`, and `first`, so the next step can use `{{steps.findUser.first.attributes.mail}}` or `{{steps.findUser.entries.0.dn}}`.
 
 ### Example chain
 
@@ -225,7 +225,7 @@ curl -s http://127.0.0.1:43147/api/connections -H 'Content-Type: application/jso
 
 Database connections do not use those REST auth types. They use username and password. Snowflake can also use account, warehouse, role, and private key. Create a MySQL, SQL Server, or Snowflake connection with `"kind": "mysql"`, `"sqlserver"`, or `"snowflake"`.
 
-Active Directory uses JNDI bind credentials on the connection. `"kind": "ad"`, `"jndi"`, or `"ldap"` all create an AD connection.
+Active Directory uses JNDI bind credentials on the connection. `"kind": "ad"`, `"jndi"`, or `"ldap"` all create an AD connection. The saved kind is `ad`.
 
 ```json
 {
@@ -239,12 +239,27 @@ Active Directory uses JNDI bind credentials on the connection. `"kind": "ad"`, `
     "password": "replace-me",
     "authentication": "simple",
     "referral": "follow",
-    "timeoutMs": 10000
+    "timeoutMs": 10000,
+    "connectTimeoutMs": 10000,
+    "sizeLimit": 100
   }
 }
 ```
 
-If `providerUrl` is omitted, the connector builds `ldap://host:port` or `ldaps://host:port` from `host`, `port`, and `ssl`.
+| Field | Purpose |
+| --- | --- |
+| `providerUrl` | Full `ldap://` or `ldaps://` URL. If omitted, the connector builds it from `host`, `port`, and `ssl`. |
+| `host`, `port`, `ssl` | Used when `providerUrl` is omitted. `ssl: true` uses port `636` and `ldaps://`. |
+| `baseDn` | Default search base. A step can override it with its own `baseDn`. |
+| `bindDn` or `username` | Bind identity for the service account. |
+| `password` | Bind password. Read responses trim this value. |
+| `authentication` | `simple` (default) or `none` for an anonymous bind. |
+| `referral` | JNDI referral handling. Default `follow`. |
+| `timeoutMs` | Read timeout. Default is the service timeout. |
+| `connectTimeoutMs` | Connect timeout. Defaults to `timeoutMs`. |
+| `sizeLimit` | Default search size limit. Default `100`. |
+
+Test a saved AD connection with `POST /api/connections/corp-ad/test`. The test binds and, when `baseDn` is set, reads that entry.
 
 ### Other step inputs
 
@@ -290,7 +305,13 @@ Stored procedure step: `operation: "procedure"` with `name`, optional `schema`, 
 
 Snowflake uses the same table and procedure shapes with `"type": "snowflake"`.
 
-Active Directory JNDI step: `"type": "ad"` with `operation` `search`, `lookup`, `authenticate`, `add`, `modify`, `delete`, or `compare`.
+### Active Directory JNDI steps
+
+An AD step uses `"type": "ad"`, `"jndi"`, or `"ldap"` and a `connectionId` that points at an `ad` connection. `operation` is `search`, `lookup`, `authenticate`, `add`, `modify`, `delete`, or `compare`. Aliases: `read` for lookup, `bind` for authenticate, `create` for add, and `update` for modify.
+
+The Java connector is `com.chainline.connector.JndiConnector`. It opens a JNDI `DirContext` with `com.sun.jndi.ldap.LdapCtxFactory`, runs the operation, and returns JSON for later steps. `com.chainline.connector.LdapFilters` builds and escapes search filters.
+
+#### Search
 
 Search a user and use the result in the next call:
 
@@ -308,13 +329,88 @@ Search a user and use the result in the next call:
       { "attribute": "sAMAccountName", "equals": "{{input.username}}" }
     ]
   },
-  "attributes": ["sAMAccountName", "mail", "displayName", "memberOf"]
+  "attributes": ["sAMAccountName", "mail", "displayName", "memberOf"],
+  "sizeLimit": 5
 }
 ```
 
-A search stores `entries`, `count`, and `first`. The next step can read `{{steps.findUser.first.attributes.mail}}` or `{{steps.findUser.entries.0.dn}}`. Structured filters escape values such as `*`, `(`, and `)`.
+| Field | Purpose |
+| --- | --- |
+| `baseDn` | Search base. Defaults to the connection `baseDn`. |
+| `scope` | `subtree` (default), `one` / `onelevel`, or `object` / `base`. |
+| `filter` | Structured object or a raw LDAP filter string. Default `(objectClass=*)`. |
+| `attributes` | Attributes to return. Omit to return every attribute. |
+| `sizeLimit` | Maximum entries. Defaults to the connection `sizeLimit`. |
+| `timeoutMs` | Search time limit. |
 
-Authenticate a user:
+A search stores this shape:
+
+```json
+{
+  "filter": "(&(objectClass=user)(sAMAccountName=riley.chen))",
+  "baseDn": "OU=Users,DC=examplecorp,DC=com",
+  "count": 1,
+  "entries": [
+    {
+      "dn": "CN=Riley Chen,OU=Users,DC=examplecorp,DC=com",
+      "attributes": {
+        "sAMAccountName": "riley.chen",
+        "mail": "riley.chen@examplecorp.com",
+        "displayName": "Riley Chen"
+      }
+    }
+  ],
+  "first": {
+    "dn": "CN=Riley Chen,OU=Users,DC=examplecorp,DC=com",
+    "attributes": {
+      "sAMAccountName": "riley.chen",
+      "mail": "riley.chen@examplecorp.com"
+    }
+  }
+}
+```
+
+The next step can read `{{steps.findUser.first.attributes.mail}}` or `{{steps.findUser.entries.0.dn}}`. A single-valued attribute is stored as a string. A multi-valued attribute is stored as an array.
+
+#### Filters
+
+Structured filters escape `*`, `(`, `)`, `\`, and NUL in values.
+
+| Filter | LDAP result |
+| --- | --- |
+| `{ "attribute": "sAMAccountName", "equals": "riley.chen" }` | `(sAMAccountName=riley.chen)` |
+| `{ "attribute": "mail", "present": true }` | `(mail=*)` |
+| `{ "attribute": "cn", "contains": "Riley" }` | `(cn=*Riley*)` |
+| `{ "attribute": "cn", "startsWith": "Riley" }` | `(cn=Riley*)` |
+| `{ "attribute": "cn", "endsWith": "Chen" }` | `(cn=*Chen)` |
+| `{ "and": [ ... ] }` | `(&( ... ))` |
+| `{ "or": [ ... ] }` | `(\|( ... ))` |
+| `{ "not": { ... } }` | `(!( ... ))` |
+
+A raw filter must already be enclosed in parentheses:
+
+```json
+"filter": "(&(objectClass=user)(sAMAccountName={{input.username}}))"
+```
+
+Use the structured form when the value comes from run input, so the connector escapes the value.
+
+#### Lookup
+
+```json
+{
+  "id": "readUser",
+  "type": "ad",
+  "connectionId": "corp-ad",
+  "operation": "lookup",
+  "dn": "{{steps.findUser.first.dn}}",
+  "attributes": ["mail", "memberOf"]
+}
+```
+
+Lookup stores `{ "dn": "...", "attributes": { ... } }`.
+
+#### Authenticate
 
 ```json
 {
@@ -322,14 +418,85 @@ Authenticate a user:
   "type": "ad",
   "connectionId": "corp-ad",
   "operation": "authenticate",
-  "principal": "{{input.username}}",
+  "principal": "{{input.userDn}}",
   "credentials": "{{input.password}}"
 }
 ```
 
-Lookup, add, modify, delete, and compare use `dn`. Modify takes a `modifications` array with `operation` `add`, `replace`, or `remove`.
+`principal` can also be `dn` or `username`. `credentials` can also be `password`. A successful bind stores `{ "authenticated": true, "principal": "..." }`. A failed bind fails the step unless `"acceptInvalidCredentials": true`, in which case the step succeeds with `"authenticated": false`. Audit logs and run APIs trim `credentials`.
 
-Script step: `scriptId` and `args`. The script receives JSON on stdin:
+#### Add, modify, delete, and compare
+
+Add an entry:
+
+```json
+{
+  "id": "createUser",
+  "type": "ad",
+  "connectionId": "corp-ad",
+  "operation": "add",
+  "dn": "CN=Riley Chen,OU=Users,DC=examplecorp,DC=com",
+  "attributes": {
+    "objectClass": ["top", "person", "organizationalPerson", "user"],
+    "cn": "Riley Chen",
+    "sn": "Chen",
+    "sAMAccountName": "riley.chen",
+    "userPrincipalName": "riley.chen@examplecorp.com"
+  }
+}
+```
+
+Modify attributes with `operation` `add`, `replace`, or `remove`:
+
+```json
+{
+  "id": "updateMail",
+  "type": "ad",
+  "connectionId": "corp-ad",
+  "operation": "modify",
+  "dn": "CN=Riley Chen,OU=Users,DC=examplecorp,DC=com",
+  "modifications": [
+    { "operation": "replace", "attribute": "mail", "value": "riley.chen@examplecorp.com" }
+  ]
+}
+```
+
+Delete and compare use `dn`. Compare also needs `attribute` and `value`:
+
+```json
+{
+  "id": "checkMail",
+  "type": "ad",
+  "connectionId": "corp-ad",
+  "operation": "compare",
+  "dn": "CN=Riley Chen,OU=Users,DC=examplecorp,DC=com",
+  "attribute": "mail",
+  "value": "riley.chen@examplecorp.com"
+}
+```
+
+Add stores `created: true`. Modify stores `modified: true`. Delete stores `deleted: true`. Compare stores `matched: true` or `false`.
+
+#### Sample AD chain
+
+The sample workflow `ad-user-lookup` searches Active Directory, then posts the returned mail address to the mock REST API:
+
+| Step | Call | Input | Output used later |
+| --- | --- | --- | --- |
+| `findUser` | AD search | `sAMAccountName` = `{{input.username}}` | `steps.findUser.first.attributes.mail` |
+| `notify` | REST POST | `customerEmail` from the AD search | shipment response |
+
+Set a real host and password on `corp-ad`, then start the sample:
+
+```bash
+curl -s http://127.0.0.1:43147/api/workflows/ad-user-lookup/runs \
+  -H 'Content-Type: application/json' \
+  -d '{ "action": "start", "input": { "username": "riley.chen" } }'
+```
+
+### Script steps
+
+A script step uses `scriptId` and `args`. The script receives JSON on stdin:
 
 ```json
 {
@@ -441,7 +608,7 @@ Security-related values are trimmed before they are stored in the audit log, wri
 
 The engine still keeps the full checkpoint internally so pause and resume can continue the same run.
 
-The sample MySQL, SQL Server, Snowflake, and Active Directory connections are templates. Set real hosts and passwords before running those workflows. The fulfillment, retry, and resume samples use the built-in mock REST endpoints and a local bash script.
+The sample MySQL, SQL Server, Snowflake, and Active Directory connections are templates. Set real hosts and passwords before running those workflows. The fulfillment, retry, and resume samples use the built-in mock REST endpoints and a local bash script. `ad-user-lookup` runs against the directory configured on `corp-ad`.
 
 ## API
 
