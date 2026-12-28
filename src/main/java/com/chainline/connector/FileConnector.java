@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -112,10 +113,37 @@ public class FileConnector {
     }
 
     static Path resolve(Path root, String relative) {
-        Path target = root.resolve(relative == null ? "" : relative).normalize();
-        if (!target.startsWith(root)) {
+        if (relative != null && relative.indexOf('\0') >= 0) {
             throw new IllegalArgumentException("Path is outside the connection root");
         }
+        Path normalizedRoot = root.toAbsolutePath().normalize();
+        Path target = normalizedRoot.resolve(relative == null ? "" : relative).normalize();
+        if (!target.startsWith(normalizedRoot)) {
+            throw new IllegalArgumentException("Path is outside the connection root");
+        }
+        try {
+            Path realRoot = Files.exists(normalizedRoot) ? normalizedRoot.toRealPath() : normalizedRoot;
+            Path probe = target;
+            while (probe != null && !Files.exists(probe)) {
+                probe = probe.getParent();
+            }
+            if (probe != null && Files.exists(probe) && !inside(realRoot, probe.toRealPath())) {
+                throw new IllegalArgumentException("Path is outside the connection root");
+            }
+            if (Files.exists(target)) {
+                Path realTarget = target.toRealPath();
+                if (!inside(realRoot, realTarget)) {
+                    throw new IllegalArgumentException("Path is outside the connection root");
+                }
+                return realTarget;
+            }
+        } catch (IOException ex) {
+            throw new IllegalArgumentException("Path could not be resolved");
+        }
         return target;
+    }
+
+    private static boolean inside(Path root, Path candidate) {
+        return candidate.equals(root) || candidate.startsWith(root);
     }
 }

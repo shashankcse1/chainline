@@ -33,7 +33,7 @@ public class RestConnector {
     private static final Set<String> METHODS = Set.of("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS");
     private final ObjectMapper mapper;
     private final ChainlineProperties properties;
-    private final HttpClient httpClient = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL).build();
+    private final HttpClient httpClient = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
     private final Map<String, CachedToken> tokens = new ConcurrentHashMap<>();
     private final Map<String, HttpClient> clients = new ConcurrentHashMap<>();
 
@@ -50,9 +50,7 @@ public class RestConnector {
             }
             String baseUrl = required(connectionConfig, "baseUrl");
             URI base = URI.create(baseUrl);
-            if (!"http".equalsIgnoreCase(base.getScheme()) && !"https".equalsIgnoreCase(base.getScheme())) {
-                return StepResult.fail("REST baseUrl must use http or https", null);
-            }
+            OutboundGuard.check(base);
 
             Map<String, String> query = stringMap(connectionConfig.get("defaultQuery"));
             query.putAll(stringMap(step.get("query")));
@@ -62,6 +60,7 @@ public class RestConnector {
 
             String path = text(step, "path", "/");
             URI uri = buildUri(baseUrl, path, query);
+            OutboundGuard.check(uri);
             int timeoutMs = step.path("timeoutMs").asInt(connectionConfig.path("timeoutMs").asInt(properties.getDefaultTimeoutMs()));
 
             HttpRequest.Builder builder = HttpRequest.newBuilder(uri).timeout(Duration.ofMillis(timeoutMs));
@@ -112,7 +111,7 @@ public class RestConnector {
             ObjectNode output = mapper.createObjectNode();
             int status;
             if (download) {
-                HttpResponse<byte[]> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
+                HttpResponse<byte[]> response = sendChecked(client, builder.build(), HttpResponse.BodyHandlers.ofByteArray());
                 status = response.statusCode();
                 output.put("status", status);
                 ObjectNode responseHeaders = output.putObject("headers");
@@ -122,7 +121,7 @@ public class RestConnector {
                 output.put("base64", Base64.getEncoder().encodeToString(bytes));
                 output.put("contentType", response.headers().firstValue("content-type").orElse(""));
             } else {
-                HttpResponse<String> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+                HttpResponse<String> response = sendChecked(client, builder.build(), HttpResponse.BodyHandlers.ofString());
                 status = response.statusCode();
                 output.put("status", status);
                 ObjectNode responseHeaders = output.putObject("headers");
@@ -222,7 +221,9 @@ public class RestConnector {
         String tokenUrl = auth.path("tokenUrl").asText("");
         HttpRequest request;
         if (!tokenUrl.isBlank()) {
-            request = HttpRequest.newBuilder(URI.create(tokenUrl))
+            URI tokenUri = URI.create(tokenUrl);
+            OutboundGuard.check(tokenUri);
+            request = HttpRequest.newBuilder(tokenUri)
                     .timeout(Duration.ofMillis(properties.getDefaultTimeoutMs()))
                     .GET()
                     .build();
@@ -279,7 +280,7 @@ public class RestConnector {
         }
         SSLContext ssl = SSLContext.getInstance("TLS");
         ssl.init(keys.getKeyManagers(), trusts == null ? null : trusts.getTrustManagers(), null);
-        HttpClient client = HttpClient.newBuilder().sslContext(ssl).followRedirects(HttpClient.Redirect.NORMAL).build();
+        HttpClient client = HttpClient.newBuilder().sslContext(ssl).followRedirects(HttpClient.Redirect.NEVER).build();
         clients.put(key, client);
         return client;
     }
@@ -378,7 +379,9 @@ public class RestConnector {
     }
 
     private String requestToken(JsonNode auth, String cacheKey, String form) throws Exception {
-        HttpRequest request = HttpRequest.newBuilder(URI.create(required(auth, "tokenUrl")))
+        URI tokenUri = URI.create(required(auth, "tokenUrl"));
+        OutboundGuard.check(tokenUri);
+        HttpRequest request = HttpRequest.newBuilder(tokenUri)
                 .timeout(Duration.ofMillis(properties.getDefaultTimeoutMs()))
                 .header("Content-Type", "application/x-www-form-urlencoded")
                 .POST(HttpRequest.BodyPublishers.ofString(form))
@@ -395,6 +398,45 @@ public class RestConnector {
         long expiresIn = body.path("expires_in").asLong(300);
         tokens.put(cacheKey, new CachedToken(token, System.currentTimeMillis() + expiresIn * 1000));
         return token;
+    }
+
+    private <T> HttpResponse<T> sendChecked(
+            HttpClient client, HttpRequest request, HttpResponse.BodyHandler<T> handler) throws Exception {
+        HttpRequest current = request;
+        for (int hop = 0; hop < 6; hop++) {
+            OutboundGuard.check(current.uri());
+            HttpResponse<T> response = client.send(current, handler);
+            int status = response.statusCode();
+            if (status < 300 || status >= 400 || status == 304) {
+                return response;
+            }
+            String location = response.headers().firstValue("location").orElse(null);
+            if (location == null || location.isBlank()) {
+                return response;
+            }
+            URI next = current.uri().resolve(location);
+            OutboundGuard.check(next);
+            boolean sameHost = current.uri().getHost() != null
+                    && current.uri().getHost().equalsIgnoreCase(next.getHost());
+            HttpRequest.Builder nextBuilder = HttpRequest.newBuilder(next)
+                    .timeout(current.timeout().orElse(Duration.ofMillis(properties.getDefaultTimeoutMs())));
+            current.headers().map().forEach((key, values) -> {
+                if ("host".equalsIgnoreCase(key)) {
+                    return;
+                }
+                if (!sameHost && ("authorization".equalsIgnoreCase(key) || "cookie".equalsIgnoreCase(key))) {
+                    return;
+                }
+                values.forEach(value -> nextBuilder.header(key, value));
+            });
+            if (status == 307 || status == 308) {
+                nextBuilder.method(current.method(), current.bodyPublisher().orElse(HttpRequest.BodyPublishers.noBody()));
+            } else {
+                nextBuilder.GET();
+            }
+            current = nextBuilder.build();
+        }
+        throw new IllegalStateException("Too many redirects");
     }
 
     private URI buildUri(String baseUrl, String path, Map<String, String> query) {

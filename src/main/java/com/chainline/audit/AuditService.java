@@ -36,7 +36,7 @@ public class AuditService {
         AuditEventEntity event = new AuditEventEntity();
         event.setId(Ids.next("aud"));
         event.setAt(Instant.now());
-        event.setActor("api");
+        event.setActor(AuditContext.actor());
         event.setAction(action);
         event.setEntityType(entityType);
         event.setEntityId(entityId);

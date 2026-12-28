@@ -1583,7 +1583,7 @@ public class ChainEngine {
         view.put("pauseRequested", run.isPauseRequested());
         view.put("cancelRequested", run.isCancelRequested());
         view.put("idempotencyKey", run.getIdempotencyKey());
-        view.put("error", run.getError());
+        view.put("error", redactor.redactText(run.getError()));
         view.put("startedAt", run.getStartedAt() == null ? null : run.getStartedAt().toString());
         view.put("finishedAt", run.getFinishedAt() == null ? null : run.getFinishedAt().toString());
         var steps = view.putArray("steps");
@@ -1595,7 +1595,7 @@ public class ChainEngine {
             item.put("attempt", step.getAttempt());
             item.set("input", redactor.redactPayload(jsons.read(step.getInputJson())));
             item.set("output", redactor.redactPayload(jsons.read(step.getOutputJson())));
-            item.put("error", step.getError());
+            item.put("error", redactor.redactText(step.getError()));
             item.put("durationMs", step.getDurationMs() == null ? 0 : step.getDurationMs());
         });
         return view;

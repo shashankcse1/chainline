@@ -9,6 +9,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.util.Set;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
@@ -29,8 +31,10 @@ public class ScriptConnector {
         try {
             String runtime = script.getRuntime() == null ? "bash" : script.getRuntime().toLowerCase(Locale.ROOT);
             dir = Files.createTempDirectory("chainline-script-");
+            restrict(dir, "rwx------");
             Path scriptFile = dir.resolve(runtime.equals("powershell") ? "step.ps1" : "step.sh");
             Files.writeString(scriptFile, script.getSource(), StandardCharsets.UTF_8);
+            restrict(scriptFile, "rwx------");
 
             List<String> command = switch (runtime) {
                 case "bash", "shell", "sh" -> List.of("bash", scriptFile.toAbsolutePath().toString());
@@ -108,6 +112,18 @@ public class ScriptConnector {
         } catch (Exception ignored) {
             return mapper.getNodeFactory().textNode(trimmed);
         }
+    }
+
+    private void restrict(Path path, String permissions) {
+        try {
+            Files.setPosixFilePermissions(path, posix(permissions));
+        } catch (Exception ignored) {
+            // The filesystem does not support POSIX permissions.
+        }
+    }
+
+    private Set<PosixFilePermission> posix(String permissions) {
+        return java.nio.file.attribute.PosixFilePermissions.fromString(permissions);
     }
 
     private void deleteQuietly(Path dir) {

@@ -372,8 +372,8 @@ public class JdbcConnector {
 
     private StepResult query(Connection connection, JsonNode step, int timeoutSec, boolean expectRows) throws SQLException {
         String sql = required(step, "sql");
-        if (sql.contains(";")) {
-            throw new IllegalArgumentException("Multiple SQL statements are not allowed");
+        if (sql.contains(";") || sql.contains("--") || sql.contains("/*") || sql.contains("*/") || sql.contains("#")) {
+            throw new IllegalArgumentException("SQL comments and multiple statements are not allowed");
         }
         List<Object> params = new ArrayList<>();
         JsonNode paramNode = step.get("params");
@@ -541,10 +541,12 @@ public class JdbcConnector {
                 case "mysql" -> mysqlUrl(config);
                 case "sqlserver" -> sqlServerUrl(config);
                 case "snowflake" -> snowflakeUrl(config, props);
-                case "h2" -> "jdbc:h2:mem:" + config.path("database").asText("chainline") + ";MODE=MySQL;DB_CLOSE_DELAY=-1";
+                case "h2" -> "jdbc:h2:mem:" + JdbcUrls.requireName(config.path("database").asText("chainline"), "database")
+                        + ";MODE=MySQL;DB_CLOSE_DELAY=-1";
                 default -> throw new IllegalArgumentException("Unsupported database kind: " + dialect);
             };
         }
+        url = JdbcUrls.requireUrl(dialect, url);
         HikariConfig hikari = new HikariConfig();
         hikari.setPoolName("chainline-" + key);
         hikari.setJdbcUrl(url);
@@ -566,20 +568,21 @@ public class JdbcConnector {
     private record PooledSource(String fingerprint, HikariDataSource dataSource) {}
 
     private String mysqlUrl(JsonNode config) {
-        String host = required(config, "host");
+        String host = JdbcUrls.requireHost(required(config, "host"));
         int port = config.path("port").asInt(3306);
-        String database = required(config, "database");
+        String database = JdbcUrls.requireName(required(config, "database"), "database");
         boolean ssl = config.path("ssl").asBoolean(false);
+        boolean allowPublicKeyRetrieval = config.path("allowPublicKeyRetrieval").asBoolean(false);
         return "jdbc:mysql://" + host + ":" + port + "/" + database
                 + "?useSSL=" + ssl
-                + "&allowPublicKeyRetrieval=true"
+                + "&allowPublicKeyRetrieval=" + allowPublicKeyRetrieval
                 + "&connectTimeout=" + config.path("timeoutMs").asInt(properties.getDefaultTimeoutMs());
     }
 
     private String sqlServerUrl(JsonNode config) {
-        String host = required(config, "host");
+        String host = JdbcUrls.requireHost(required(config, "host"));
         int port = config.path("port").asInt(1433);
-        String database = required(config, "database");
+        String database = JdbcUrls.requireName(required(config, "database"), "database");
         boolean ssl = config.path("ssl").asBoolean(true);
         return "jdbc:sqlserver://" + host + ":" + port
                 + ";databaseName=" + database
@@ -589,7 +592,7 @@ public class JdbcConnector {
     }
 
     private String snowflakeUrl(JsonNode config, Properties props) {
-        String account = required(config, "account");
+        String account = JdbcUrls.requireHost(required(config, "account"));
         String host = account.contains(".") ? account : account + ".snowflakecomputing.com";
         if (config.hasNonNull("warehouse")) {
             props.setProperty("warehouse", config.path("warehouse").asText());

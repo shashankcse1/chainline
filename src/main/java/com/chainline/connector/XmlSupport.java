@@ -67,6 +67,10 @@ public final class XmlSupport {
             DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
             factory.setNamespaceAware(false);
             factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+            setFeature(factory, "http://xml.org/sax/features/external-general-entities", false);
+            setFeature(factory, "http://xml.org/sax/features/external-parameter-entities", false);
+            factory.setExpandEntityReferences(false);
+            factory.setXIncludeAware(false);
             Document document = factory.newDocumentBuilder()
                     .parse(new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8)));
             Element root = document.getDocumentElement();
@@ -75,6 +79,14 @@ public final class XmlSupport {
             return output;
         } catch (Exception ex) {
             return mapper.getNodeFactory().textNode(body);
+        }
+    }
+
+    private static void setFeature(DocumentBuilderFactory factory, String feature, boolean enabled) {
+        try {
+            factory.setFeature(feature, enabled);
+        } catch (Exception ignored) {
+            // Keep parsing when the XML implementation does not expose this feature.
         }
     }
 

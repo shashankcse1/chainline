@@ -26,6 +26,7 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - [Conditions, retries, and circuit breaking](#conditions-retries-and-circuit-breaking)
 - [Pause and resume](#pause-and-resume)
 - [Audit and secret trimming](#audit-and-secret-trimming)
+- [Security](#security)
 - [Sample workflows](#sample-workflows)
 - [API](#api)
 
@@ -77,6 +78,8 @@ mvn test
 curl -s http://127.0.0.1:43147/health
 ```
 
+Management calls under `/api`, except `/api/hooks`, require an API key. Set `CHAINLINE_API_KEY`, or read the generated key from `./data/api-key`. Send it as `Authorization: Bearer <key>` or `X-Chainline-Key: <key>`. `/health` and `/mock` stay open.
+
 Config files can be JSON or YAML: `connections.json`, `scripts.json`, `workflows.json`, or the same names with `.yml` / `.yaml`. After the first load, change a saved id through the API. Restarting the service does not overwrite an id that is already stored.
 
 Useful service settings in `application.yml`:
@@ -88,6 +91,8 @@ Useful service settings in `application.yml`:
 | `chainline.default-backoff-ms` | `400` | Default retry backoff |
 | `chainline.scheduler-enabled` | `true` | Turns schedule triggers on or off |
 | `chainline.thread-pool-size` | `32` | Maximum connector calls that can run at the same time |
+| `chainline.api-auth-enabled` | `true` | Requires an API key on management and run endpoints |
+| `chainline.api-key` | empty | API key. If empty, Chainline writes one to `./data/api-key`. `CHAINLINE_API_KEY` overrides it |
 
 ## Configuration model
 
@@ -272,7 +277,7 @@ Authentication lives on the **connection**, not on each step. Every step that us
 | `ad` | JNDI bind with `bindDn` or `username`, plus `password` |
 | `script` | Local runtime only: `bash` or `powershell` |
 | `file` | Local directory `root`. Paths stay inside that root. |
-| `sftp` | `host`, `port`, `username`, and `password` or `privateKey` |
+| `sftp` | `host`, `port`, `username`, and `password` or `privateKey`. Host-key checking is on by default and needs `knownHosts`. Optional `root` keeps paths inside that directory |
 | `storage`, `blob`, `s3` | REST `baseUrl` plus the same REST auth options |
 
 Create a REST connection:
@@ -691,7 +696,7 @@ The Java connector is `com.chainline.connector.JndiConnector`. It opens a JNDI `
 | --- | --- |
 | `baseDn` | Search base. Defaults to the connection `baseDn`. |
 | `scope` | `subtree` (default), `one` / `onelevel`, or `object` / `base`. |
-| `filter` | Structured object or a raw LDAP filter string. Default `(objectClass=*)`. |
+| `filter` | Structured object. Default `(objectClass=*)`. Raw filter strings are rejected so values stay escaped. |
 | `attributes` | Attributes to return. Omit to return every attribute. |
 | `sizeLimit` | Maximum entries. Defaults to the connection `sizeLimit`. |
 | `timeoutMs` | Search time limit. |
@@ -776,13 +781,7 @@ Structured filters escape `*`, `(`, `)`, `\`, and NUL in values.
 | `{ "or": [ ... ] }` | `(\|( ... ))` |
 | `{ "not": { ... } }` | `(!( ... ))` |
 
-A raw filter must already be enclosed in parentheses:
-
-```json
-"filter": "(&(objectClass=user)(sAMAccountName={{input.username}}))"
-```
-
-Use the structured form when the value comes from run input, so the connector escapes the value.
+Use the structured form for every search. The connector escapes `*`, `(`, `)`, `\`, and NUL in the values, including values that come from run input.
 
 #### Lookup
 
@@ -893,7 +892,7 @@ A SOAP step POSTs XML and parses the XML response. If the HTTP 200 body contains
 }
 ```
 
-SFTP uses the same step shape with `"type": "sftp"`. Object storage uses `"type": "storage"` and sends GET, PUT, or DELETE to the connection `baseUrl`.
+SFTP uses the same step shape with `"type": "sftp"`. The connection checks the server host key by default. Set `knownHosts` to a known-hosts file. Set `strictHostKeyChecking` to `false` only when that check must be turned off. If `root` is set, the step `path` must stay inside that directory. Object storage uses `"type": "storage"` and sends GET, PUT, or DELETE to the connection `baseUrl`.
 
 ### Script steps
 
@@ -2093,7 +2092,8 @@ curl -s -X POST http://127.0.0.1:43147/mock/gate/open
 Every run writes an audit trail to the database and to the application log. Read it with:
 
 ```bash
-curl -s http://127.0.0.1:43147/api/audit/runs/<runId>
+curl -s http://127.0.0.1:43147/api/audit/runs/<runId> \
+  -H "Authorization: Bearer $(cat ./data/api-key)"
 ```
 
 The trail includes:
@@ -2108,6 +2108,18 @@ The trail includes:
 Security-related values are trimmed before they are stored in the audit log, written to the application log, or returned by the run and audit APIs. That includes passwords, JNDI `credentials`, tokens, client secrets, private keys, API keys, cookies, and `Authorization` headers. A trimmed field is returned as an empty string with a matching `*Set: true` flag. Business fields such as `orderId` stay visible.
 
 The engine still keeps the full checkpoint internally so pause and resume can continue the same run.
+
+Audit events record the actor: `api` for a keyed management call, `webhook` for a hook, `scheduler` for a schedule or wait timeout, and `local` when API authentication is turned off.
+
+## Security
+
+- Management and run APIs require the API key. Webhook calls use the workflow webhook secret or HMAC when that auth is configured.
+- The H2 state database is a local file. It is not opened for other processes.
+- File steps stay inside the connection root, including when a path goes through a symbolic link.
+- REST, storage, and OAuth calls reject link-local and cloud metadata addresses, URLs with embedded credentials, and redirects to those addresses.
+- JDBC URLs must match the connection kind. Options that run scripts or load local files are rejected. Raw SQL cannot include a second statement or a comment.
+- LDAP searches use structured filters so values from run input are escaped.
+- Request bodies larger than `chainline.max-payload-bytes` are rejected.
 
 ## Sample workflows
 
@@ -2177,6 +2189,7 @@ The sample MySQL, SQL Server, Snowflake, and Active Directory connections are te
 ```bash
 curl -s http://127.0.0.1:43147/api/workflows/recover-and-batch/runs \
   -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -d '{ "action": "start", "input": { "orderId": "1001", "rows": [ { "id": "1", "status": "open", "region": "east", "amount": 10 }, { "id": "2", "status": "closed", "region": "west", "amount": 5 } ], "nested": [ [1, 2], [3] ] } }'
 ```
 
@@ -2184,10 +2197,12 @@ Start `wait-for-callback` with `"async": true`, then POST `{ "action": "callback
 
 ## API
 
+Every `/api` call except `/api/hooks/{workflowId}` needs `Authorization: Bearer <key>` or `X-Chainline-Key`. The key is `CHAINLINE_API_KEY`, or the value in `./data/api-key`.
+
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/health` | Liveness |
-| GET/POST | `/api/connections` | List or create connections |
+| GET/POST | `/api/connections` | List or create connections. Requires the API key |
 | GET/PUT/DELETE | `/api/connections/{id}` | Read, update, or delete a connection |
 | POST | `/api/connections/{id}/test` | Test a saved connection |
 | GET/POST | `/api/scripts` | List or create scripts |
@@ -2195,7 +2210,7 @@ Start `wait-for-callback` with `"async": true`, then POST `{ "action": "callback
 | GET/POST | `/api/workflows` | List or create workflows |
 | GET/PUT/DELETE | `/api/workflows/{id}` | Read, update, or delete a workflow |
 | POST | `/api/workflows/{id}/runs` | Start, pause, resume, or cancel a run from the body. A workflow `response` can replace the body and set the HTTP status |
-| POST | `/api/hooks/{workflowId}` | Start a run from a webhook body. Uses the same `response` mapping. Optional webhook auth can require a shared secret or HMAC signature |
+| POST | `/api/hooks/{workflowId}` | Start a run from a webhook body. Uses the same `response` mapping. Optional webhook auth can require a shared secret or HMAC signature. Does not use the management API key |
 | GET | `/api/runs` | Recent runs |
 | GET | `/api/runs/{id}` | Run state, checkpoints, and step output |
 | POST | `/api/runs` | Pause, resume, callback, or cancel a run from the body |

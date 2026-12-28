@@ -35,4 +35,16 @@ class SecretRedactorTest {
         assertFalse(redacted.toString().contains("s3cret"));
         assertFalse(redacted.toString().contains("Bearer abc"));
     }
+
+    @Test
+    void scrubsSecretValuesCopiedIntoFreeText() {
+        ObjectNode payload = mapper.createObjectNode();
+        payload.put("password", "s3cret-value");
+        payload.put("stdout", "login failed for s3cret-value");
+
+        var redacted = redactor.redactPayload(payload);
+
+        assertEquals("", redacted.path("password").asText());
+        assertFalse(redacted.path("stdout").asText().contains("s3cret-value"));
+    }
 }

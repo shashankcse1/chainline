@@ -1,5 +1,6 @@
 package com.chainline.engine;
 
+import com.chainline.audit.AuditContext;
 import com.chainline.config.ChainlineProperties;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -30,6 +31,15 @@ public class WorkflowScheduler {
         if (!properties.isSchedulerEnabled()) {
             return;
         }
+        AuditContext.set("scheduler");
+        try {
+            tickSchedules();
+        } finally {
+            AuditContext.clear();
+        }
+    }
+
+    private void tickSchedules() {
         Instant now = Instant.now();
         for (ObjectNode workflow : catalog.listWorkflows()) {
             if (!workflow.path("enabled").asBoolean(true)) {

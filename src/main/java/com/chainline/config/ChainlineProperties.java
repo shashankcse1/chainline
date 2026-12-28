@@ -15,6 +15,8 @@ public class ChainlineProperties {
     private int circuitResetMs = 30_000;
     private boolean schedulerEnabled = true;
     private int threadPoolSize = 32;
+    private boolean apiAuthEnabled = true;
+    private String apiKey = "";
 
     public String getConfigDir() {
         return configDir;
@@ -102,5 +104,21 @@ public class ChainlineProperties {
 
     public void setThreadPoolSize(int threadPoolSize) {
         this.threadPoolSize = threadPoolSize;
+    }
+
+    public boolean isApiAuthEnabled() {
+        return apiAuthEnabled;
+    }
+
+    public void setApiAuthEnabled(boolean apiAuthEnabled) {
+        this.apiAuthEnabled = apiAuthEnabled;
+    }
+
+    public String getApiKey() {
+        return apiKey;
+    }
+
+    public void setApiKey(String apiKey) {
+        this.apiKey = apiKey;
     }
 }

@@ -32,7 +32,7 @@ public class SftpConnector {
             channel = (ChannelSftp) session.openChannel("sftp");
             channel.connect(config.path("timeoutMs").asInt(15000));
             String operation = step.path("operation").asText("read").toLowerCase(Locale.ROOT);
-            String path = step.path("path").asText("");
+            String path = SftpPaths.confine(config.path("root").asText(null), step.path("path").asText(""));
             return switch (operation) {
                 case "read" -> read(channel, path);
                 case "write" -> write(channel, path, step);
@@ -70,6 +70,12 @@ public class SftpConnector {
 
     private Session open(JsonNode config) throws Exception {
         JSch jsch = new JSch();
+        boolean strict = !config.has("strictHostKeyChecking") || config.path("strictHostKeyChecking").asBoolean(true);
+        if (config.hasNonNull("knownHosts")) {
+            jsch.setKnownHosts(config.path("knownHosts").asText());
+        } else if (strict) {
+            throw new IllegalArgumentException("SFTP strict host checking requires knownHosts");
+        }
         if (config.hasNonNull("privateKey")) {
             jsch.addIdentity("chainline", config.path("privateKey").asText().getBytes(StandardCharsets.UTF_8), null,
                     config.path("passphrase").asText("").getBytes(StandardCharsets.UTF_8));
@@ -82,7 +88,7 @@ public class SftpConnector {
             session.setPassword(config.path("password").asText());
         }
         Properties props = new Properties();
-        props.put("StrictHostKeyChecking", config.path("strictHostKeyChecking").asBoolean(false) ? "yes" : "no");
+        props.put("StrictHostKeyChecking", strict ? "yes" : "no");
         session.setConfig(props);
         session.connect(config.path("timeoutMs").asInt(15000));
         return session;

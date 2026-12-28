@@ -31,14 +31,7 @@ public final class LdapFilters {
             return "(objectClass=*)";
         }
         if (filter.isTextual()) {
-            String raw = filter.asText().trim();
-            if (raw.isEmpty()) {
-                return "(objectClass=*)";
-            }
-            if (!raw.startsWith("(") || !raw.endsWith(")")) {
-                throw new IllegalArgumentException("LDAP filter must be enclosed in parentheses");
-            }
-            return raw;
+            throw new IllegalArgumentException("LDAP filter must be a structured object so values are escaped");
         }
         if (!filter.isObject()) {
             throw new IllegalArgumentException("filter must be a string or object");

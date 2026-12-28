@@ -262,7 +262,7 @@ public class JndiConnector {
         int connectTimeoutMs = connectionConfig.path("connectTimeoutMs").asInt(timeoutMs);
         env.put("com.sun.jndi.ldap.connect.timeout", String.valueOf(connectTimeoutMs));
         env.put("com.sun.jndi.ldap.read.timeout", String.valueOf(timeoutMs));
-        env.put(Context.REFERRAL, connectionConfig.path("referral").asText("follow"));
+        env.put(Context.REFERRAL, connectionConfig.path("referral").asText("ignore"));
         if (connectionConfig.path("ssl").asBoolean(providerUrl(connectionConfig).startsWith("ldaps://"))) {
             env.put(Context.SECURITY_PROTOCOL, "ssl");
         }
@@ -272,12 +272,20 @@ public class JndiConnector {
     private String providerUrl(JsonNode config) {
         String providerUrl = config.path("providerUrl").asText(null);
         if (providerUrl != null && !providerUrl.isBlank()) {
-            if (!providerUrl.startsWith("ldap://") && !providerUrl.startsWith("ldaps://")) {
+            java.net.URI uri = java.net.URI.create(providerUrl);
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            if (!scheme.equals("ldap") && !scheme.equals("ldaps")) {
                 throw new IllegalArgumentException("providerUrl must start with ldap:// or ldaps://");
+            }
+            if (uri.getUserInfo() != null || uri.getHost() == null || uri.getHost().isBlank()) {
+                throw new IllegalArgumentException("providerUrl host is required");
             }
             return providerUrl;
         }
         String host = required(config, "host");
+        if (!host.matches("[A-Za-z0-9._:\\[\\]-]+")) {
+            throw new IllegalArgumentException("Invalid JNDI host");
+        }
         boolean ssl = config.path("ssl").asBoolean(false);
         int port = config.path("port").asInt(ssl ? 636 : 389);
         return (ssl ? "ldaps://" : "ldap://") + host + ":" + port;

@@ -73,9 +73,14 @@ public class WebhookAuth {
         if (expected == null || provided == null) {
             return false;
         }
-        return MessageDigest.isEqual(
-                expected.getBytes(StandardCharsets.UTF_8),
-                provided.getBytes(StandardCharsets.UTF_8));
+        byte[] left = expected.getBytes(StandardCharsets.UTF_8);
+        byte[] right = provided.getBytes(StandardCharsets.UTF_8);
+        int length = Math.max(left.length, right.length);
+        byte[] paddedLeft = new byte[length];
+        byte[] paddedRight = new byte[length];
+        System.arraycopy(left, 0, paddedLeft, 0, left.length);
+        System.arraycopy(right, 0, paddedRight, 0, right.length);
+        return MessageDigest.isEqual(paddedLeft, paddedRight) && left.length == right.length;
     }
 
     @FunctionalInterface

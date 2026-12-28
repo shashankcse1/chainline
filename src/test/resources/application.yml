@@ -24,3 +24,4 @@ chainline:
   circuit-reset-ms: 30000
   scheduler-enabled: false
   thread-pool-size: 16
+  api-auth-enabled: false

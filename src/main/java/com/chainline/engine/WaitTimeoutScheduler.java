@@ -1,5 +1,6 @@
 package com.chainline.engine;
 
+import com.chainline.audit.AuditContext;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -13,6 +14,11 @@ public class WaitTimeoutScheduler {
 
     @Scheduled(fixedDelay = 250)
     public void tick() {
-        engine.failTimedOutWaits();
+        AuditContext.set("scheduler");
+        try {
+            engine.failTimedOutWaits();
+        } finally {
+            AuditContext.clear();
+        }
     }
 }
