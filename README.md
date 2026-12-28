@@ -27,9 +27,132 @@ mvn spring-boot:run
 
 The service listens on port `43147`. Sample connections, scripts, and workflows load from `config/` on first start. Runtime state is stored in `./data/chainline`.
 
-## Configure without code
+## Usage
 
-Edit the files in `config/`, or call the API.
+There are three separate configs:
+
+1. **Connection** — where and how to connect, including authentication.
+2. **Workflow** — the chain: which calls run, in which order, and how data moves between them.
+3. **Run input** — the payload for one execution, for example `{ "orderId": "1001" }`.
+
+Edit the files in `config/`, or call the API. Secrets in connection configs are omitted from read responses. Send a blank secret on update to keep the stored value.
+
+### Define a chain
+
+Chaining is the ordered `steps` list on a workflow. Each step is one call. The run starts with the JSON you POST as `input`. After a step succeeds, its result is stored under `steps.<stepId>`, and later steps read those values with `{{...}}` templates.
+
+Start a run like this:
+
+```bash
+curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
+  -H 'Content-Type: application/json' \
+  -d '{ "input": { "orderId": "1001" } }'
+```
+
+That `input` object is available to every step as `{{input.orderId}}`.
+
+You can mix any order: REST → MySQL → script → Snowflake → REST. A later step can reference an earlier step id.
+
+### Call 1 and call 2 inputs
+
+The sample workflow `fulfill-order` is:
+
+| Step | Call | Input | Output used later |
+| --- | --- | --- | --- |
+| `fetchOrder` | REST GET | path `/mock/orders/{{input.orderId}}` → `/mock/orders/1001` | `steps.fetchOrder.body.customerId` = `c-9` |
+| `fetchCustomer` | REST GET | path `/mock/customers/{{steps.fetchOrder.body.customerId}}` → `/mock/customers/c-9` | `steps.fetchCustomer.body` |
+| `buildShipment` | bash script | `args.order` from call 1, `args.customer` from call 2 | `steps.buildShipment.output` |
+| `createShipment` | REST POST | body `{{steps.buildShipment.output}}` | shipment id |
+
+Call 1 does not take the previous call’s response. Its input comes from the run payload:
+
+```json
+{
+  "id": "fetchOrder",
+  "type": "rest",
+  "connectionId": "local-mock",
+  "method": "GET",
+  "path": "/mock/orders/{{input.orderId}}"
+}
+```
+
+Call 2 uses call 1’s response:
+
+```json
+{
+  "id": "fetchCustomer",
+  "type": "rest",
+  "connectionId": "local-mock",
+  "method": "GET",
+  "path": "/mock/customers/{{steps.fetchOrder.body.customerId}}"
+}
+```
+
+A REST step stores this shape:
+
+```json
+{
+  "status": 200,
+  "headers": { "content-type": "application/json" },
+  "body": { "id": "1001", "customerId": "c-9", "total": 128.4 }
+}
+```
+
+Call 2 reads `steps.fetchOrder.body.customerId`. A database select stores `rows`, so the next step can use `{{steps.findCustomer.rows.0.email}}`. A script stores parsed stdout under `output`.
+
+### Example chain
+
+Put the steps in `config/workflows.json`, or POST them to `/api/workflows`:
+
+```json
+{
+  "id": "order-to-erp",
+  "name": "Order to ERP",
+  "definition": {
+    "steps": [
+      {
+        "id": "call1",
+        "type": "rest",
+        "connectionId": "orders-api",
+        "method": "GET",
+        "path": "/orders/{{input.orderId}}"
+      },
+      {
+        "id": "call2",
+        "type": "mysql",
+        "connectionId": "orders-mysql",
+        "operation": "table",
+        "table": {
+          "action": "select",
+          "name": "customers",
+          "where": { "id": "{{steps.call1.body.customerId}}" },
+          "limit": 1
+        }
+      },
+      {
+        "id": "call3",
+        "type": "sqlserver",
+        "connectionId": "erp-sqlserver",
+        "operation": "procedure",
+        "procedure": {
+          "schema": "dbo",
+          "name": "usp_CreateShipment",
+          "parameters": [
+            { "name": "OrderId", "mode": "IN", "value": "{{input.orderId}}" },
+            { "name": "CustomerEmail", "mode": "IN", "value": "{{steps.call2.rows.0.email}}" }
+          ]
+        }
+      }
+    ]
+  }
+}
+```
+
+Here call 1 input is `input.orderId`. Call 2 input is the customer id returned by call 1. Call 3 input is the run’s order id plus the email returned by call 2.
+
+### Authentication types
+
+Authentication lives on the **connection**, not on each step. Every step that uses that `connectionId` gets the same auth.
 
 Create a REST connection:
 
@@ -47,24 +170,64 @@ curl -s http://127.0.0.1:43147/api/connections -H 'Content-Type: application/jso
 }'
 ```
 
-Create a MySQL, SQL Server, or Snowflake connection with `"kind": "mysql"`, `"sqlserver"`, or `"snowflake"`.
+**None**
 
-Run the sample fulfillment chain:
-
-```bash
-curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
-  -H 'Content-Type: application/json' \
-  -d '{ "input": { "orderId": "1001" } }'
+```json
+"auth": { "type": "none" }
 ```
 
-If a run fails, inspect it and resume. Resume skips steps that already succeeded.
+**Basic**
 
-```bash
-curl -s http://127.0.0.1:43147/api/runs/<runId>
-curl -s -X POST http://127.0.0.1:43147/api/runs/<runId>/resume
+```json
+"auth": { "type": "basic", "username": "orders_app", "password": "secret" }
 ```
 
-## Database step shapes
+**Bearer token**
+
+```json
+"auth": { "type": "bearer", "token": "eyJhbGciOi..." }
+```
+
+**API key in a header**
+
+```json
+"auth": { "type": "apiKey", "in": "header", "name": "X-API-Key", "value": "abc123" }
+```
+
+**API key in the query string**
+
+```json
+"auth": { "type": "apiKey", "in": "query", "name": "api_key", "value": "abc123" }
+```
+
+**Custom headers**
+
+```json
+"auth": {
+  "type": "custom",
+  "headers": { "X-Client-Id": "chainline", "X-Tenant": "acme" }
+}
+```
+
+**OAuth2 client credentials**
+
+```json
+"auth": {
+  "type": "oauth2ClientCredentials",
+  "tokenUrl": "https://auth.examplecorp.com/oauth/token",
+  "clientId": "chainline",
+  "clientSecret": "secret",
+  "scope": "orders.read"
+}
+```
+
+Database connections do not use those REST auth types. They use username and password. Snowflake can also use account, warehouse, role, and private key. Create a MySQL, SQL Server, or Snowflake connection with `"kind": "mysql"`, `"sqlserver"`, or `"snowflake"`.
+
+### Other step inputs
+
+REST step fields: `method`, `path`, `query`, `headers`, `body`, `contentType`, `timeoutMs`.
+
+Database table step: `operation: "table"` with `action` `select`, `insert`, `update`, or `delete`, plus `name`, optional `schema`, `columns`, `where`, `values`, and `limit`. `update` and `delete` require `where`.
 
 Table read:
 
@@ -83,9 +246,7 @@ Table read:
 }
 ```
 
-Table write actions are `insert`, `update`, and `delete`. `update` and `delete` require `where`.
-
-Stored procedure:
+Stored procedure step: `operation: "procedure"` with `name`, optional `schema`, and `parameters` using `mode` `IN`, `OUT`, or `INOUT`.
 
 ```json
 {
@@ -106,6 +267,27 @@ Stored procedure:
 
 Snowflake uses the same table and procedure shapes with `"type": "snowflake"`.
 
+Script step: `scriptId` and `args`. The script receives JSON on stdin:
+
+```json
+{
+  "input": { "orderId": "1001" },
+  "args": { "order": { "...": "from call 1" }, "customer": { "...": "from call 2" } },
+  "steps": { "fetchOrder": { "...": "full call 1 result" } }
+}
+```
+
+### Resume a failed run
+
+If a run fails, inspect it and resume. Resume skips steps that already succeeded.
+
+```bash
+curl -s http://127.0.0.1:43147/api/runs/<runId>
+curl -s -X POST http://127.0.0.1:43147/api/runs/<runId>/resume
+```
+
+The sample MySQL, SQL Server, and Snowflake connections are templates. Set real hosts and passwords before running those workflows. The fulfillment, retry, and resume samples use the built-in mock REST endpoints and a local bash script.
+
 ## API
 
 | Method | Path | Purpose |
@@ -124,7 +306,3 @@ Snowflake uses the same table and procedure shapes with `"type": "snowflake"`.
 | POST | `/api/runs/{id}/resume` | Resume a failed run from the failed step |
 | GET | `/api/audit` | Recent audit events |
 | GET | `/api/audit/runs/{runId}` | Audit events for one run |
-
-Secrets in connection configs are omitted from read responses. Send a blank secret on update to keep the stored value.
-
-The sample MySQL, SQL Server, and Snowflake connections are templates. Set real hosts and passwords before running those workflows. The fulfillment, retry, and resume samples use the built-in mock REST endpoints and a local bash script.
