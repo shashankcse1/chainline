@@ -19,6 +19,7 @@ import com.chainline.store.RunStepRepository;
 import com.chainline.store.ScriptEntity;
 import com.chainline.store.WorkflowEntity;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.Instant;
 import java.util.Locale;
@@ -248,6 +249,19 @@ public class ChainEngine {
             run.setCurrentStepId(stepId);
             saveRun(run);
 
+            if (isForEach(step)) {
+                if (!conditionPasses(step.path("when"), context)) {
+                    saveStep(run.getId(), stepId, "skipped", 0, step, jsons.mapper().createObjectNode(), null, Instant.now(), Instant.now());
+                    audit.record("step.skip", "step", stepId, run.getId(), stepDetail(step, jsons.mapper().createObjectNode(), null, 0));
+                    continue;
+                }
+                if (!runForEach(run, workflow, definition, step, context, stepOutputs)) {
+                    return;
+                }
+                run = requireRun(run.getId());
+                continue;
+            }
+
             JsonNode resolvedStep = templates.resolve(step, context);
             if (!conditionPasses(resolvedStep.path("when"), context)) {
                 saveStep(run.getId(), stepId, "skipped", 0, resolvedStep, jsons.mapper().createObjectNode(), null, Instant.now(), Instant.now());
@@ -335,6 +349,261 @@ public class ChainEngine {
         ObjectNode succeedDetail = jsons.mapper().createObjectNode();
         succeedDetail.set("output", context);
         audit.record("run.succeed", "run", run.getId(), run.getId(), succeedDetail);
+    }
+
+    private boolean failOnEmpty(JsonNode step) {
+        JsonNode rule = step.get("failOnEmpty");
+        return rule != null && !rule.isNull() && !rule.isMissingNode() && !(rule.isBoolean() && !rule.asBoolean());
+    }
+
+    private void clearForEachLocals(ObjectNode context, String alias, JsonNode innerSteps, ObjectNode stepOutputs) {
+        context.remove(alias);
+        context.remove("item");
+        context.remove("index");
+        innerSteps.forEach(inner -> {
+            String innerId = inner.path("id").asText(null);
+            if (innerId != null && !innerId.isBlank()) {
+                stepOutputs.remove(innerId);
+            }
+        });
+        context.set("steps", stepOutputs);
+    }
+
+    private boolean isForEach(JsonNode step) {
+        return step.has("forEach") || "foreach".equalsIgnoreCase(step.path("type").asText(""));
+    }
+
+    private boolean runForEach(
+            RunEntity run,
+            WorkflowEntity workflow,
+            JsonNode definition,
+            JsonNode step,
+            ObjectNode context,
+            ObjectNode stepOutputs) {
+        String stepId = step.path("id").asText();
+        JsonNode innerSteps = step.path("steps");
+        if (!innerSteps.isArray() || innerSteps.isEmpty()) {
+            failRun(run, stepId, "forEach requires a non-empty steps array");
+            return false;
+        }
+        JsonNode source = step.has("forEach") ? step.get("forEach") : step.get("items");
+        JsonNode items = templates.resolve(source, context);
+        if (items == null || !items.isArray()) {
+            failRun(run, stepId, "forEach source must resolve to an array");
+            return false;
+        }
+        if (items.size() * innerSteps.size() > properties.getMaxSteps()) {
+            failRun(run, stepId, "forEach exceeds max steps");
+            return false;
+        }
+
+        ObjectNode foreachStep = step.deepCopy();
+        foreachStep.set("forEach", items);
+        if (failOnEmpty(step) && items.isEmpty()) {
+            Instant now = Instant.now();
+            saveStep(run.getId(), stepId, "failed", 1, foreachStep, items, "Empty result at forEach", now, now);
+            audit.record("step.fail", "step", stepId, run.getId(), stepDetail(foreachStep, items, "Empty result at forEach", 1));
+            failRun(run, stepId, "Empty result at forEach");
+            return false;
+        }
+
+        String alias = step.path("as").asText("item");
+        ObjectNode output = existingForEachOutput(run.getId(), stepId, items.size());
+        ArrayNode results = (ArrayNode) output.get("results");
+        int startIndex = output.path("completed").asInt(0);
+        Instant started = Instant.now();
+        audit.record("step.start", "step", stepId, run.getId(), stepDetail(foreachStep, null, null, 0));
+
+        for (int index = startIndex; index < items.size(); index++) {
+            run = requireRun(run.getId());
+            if (run.isPauseRequested()) {
+                context.remove(alias);
+                context.remove("item");
+                context.remove("index");
+                saveStep(run.getId(), stepId, "running", 1, foreachStep, output, null, started, Instant.now());
+                stepOutputs.set(stepId, output);
+                context.set("steps", stepOutputs);
+                clearForEachLocals(context, alias, innerSteps, stepOutputs);
+                pauseRun(run, stepId, context);
+                return false;
+            }
+
+            JsonNode item = items.get(index);
+            context.set("item", item);
+            context.put("index", index);
+            context.set(alias, item);
+            ObjectNode iteration = results.size() > index && results.get(index).isObject()
+                    ? (ObjectNode) results.get(index)
+                    : jsons.mapper().createObjectNode();
+            iteration.put("index", index);
+            iteration.set("item", item);
+            ObjectNode iterationSteps = iteration.has("steps") && iteration.get("steps").isObject()
+                    ? (ObjectNode) iteration.get("steps")
+                    : iteration.putObject("steps");
+
+            for (JsonNode inner : innerSteps) {
+                String innerId = inner.path("id").asText(null);
+                if (innerId == null || innerId.isBlank()) {
+                    failRun(run, stepId, "Each forEach step requires an id");
+                    return false;
+                }
+                String storedId = stepId + "[" + index + "]." + innerId;
+                RunStepEntity existing = runSteps.findByRunIdAndStepId(run.getId(), storedId).orElse(null);
+                if (existing != null && ("succeeded".equals(existing.getStatus()) || "skipped".equals(existing.getStatus()))) {
+                    if (existing.getOutputJson() != null) {
+                        JsonNode innerOutput = jsons.read(existing.getOutputJson());
+                        iterationSteps.set(innerId, innerOutput);
+                        stepOutputs.set(innerId, innerOutput);
+                    }
+                    continue;
+                }
+
+                run = requireRun(run.getId());
+                if (run.isPauseRequested()) {
+                    saveIteration(results, index, iteration);
+                    output.put("completed", index);
+                    output.put("count", items.size());
+                    saveStep(run.getId(), stepId, "running", 1, foreachStep, output, null, started, Instant.now());
+                    stepOutputs.set(stepId, output);
+                    context.set("steps", stepOutputs);
+                    clearForEachLocals(context, alias, innerSteps, stepOutputs);
+                    pauseRun(run, stepId, context);
+                    return false;
+                }
+
+                JsonNode resolvedInner = templates.resolve(inner, context);
+                if (!conditionPasses(resolvedInner.path("when"), context)) {
+                    Instant now = Instant.now();
+                    saveStep(run.getId(), storedId, "skipped", 0, resolvedInner, jsons.mapper().createObjectNode(), null, now, now);
+                    audit.record("step.skip", "step", storedId, run.getId(), stepDetail(resolvedInner, jsons.mapper().createObjectNode(), null, 0));
+                    continue;
+                }
+
+                StepResult last = runResolvedStep(run, definition, resolvedInner, context, storedId);
+                if (!last.success()) {
+                    saveIteration(results, index, iteration);
+                    output.put("completed", index);
+                    output.put("count", items.size());
+                    Instant finished = Instant.now();
+                    saveStep(run.getId(), stepId, "failed", 1, foreachStep, output, last.error(), started, finished);
+                    stepOutputs.set(stepId, output);
+                    context.set("steps", stepOutputs);
+                    run.setContextJson(jsons.write(context));
+                    audit.record("step.fail", "step", stepId, run.getId(), stepDetail(foreachStep, output, last.error(), 1));
+                    clearForEachLocals(context, alias, innerSteps, stepOutputs);
+                    failRun(run, stepId, last.error());
+                    return false;
+                }
+                iterationSteps.set(innerId, last.output() == null ? jsons.mapper().nullNode() : last.output());
+                stepOutputs.set(innerId, last.output() == null ? jsons.mapper().nullNode() : last.output());
+                context.set("steps", stepOutputs);
+            }
+
+            saveIteration(results, index, iteration);
+            output.put("completed", index + 1);
+            output.put("count", items.size());
+            saveStep(run.getId(), stepId, "running", 1, foreachStep, output, null, started, Instant.now());
+            stepOutputs.set(stepId, output);
+            context.set("steps", stepOutputs);
+            run.setContextJson(jsons.write(context));
+            saveRun(run);
+        }
+
+        clearForEachLocals(context, alias, innerSteps, stepOutputs);
+        Instant finished = Instant.now();
+        saveStep(run.getId(), stepId, "succeeded", 1, foreachStep, output, null, started, finished);
+        stepOutputs.set(stepId, output);
+        context.set("steps", stepOutputs);
+        run.setContextJson(jsons.write(context));
+        run.setFailedStepId(null);
+        saveRun(run);
+        audit.record("step.succeed", "step", stepId, run.getId(), stepDetail(foreachStep, output, null, 1));
+        return true;
+    }
+
+    private ObjectNode existingForEachOutput(String runId, String stepId, int count) {
+        ObjectNode output = jsons.mapper().createObjectNode();
+        output.put("count", count);
+        output.put("completed", 0);
+        output.putArray("results");
+        RunStepEntity existing = runSteps.findByRunIdAndStepId(runId, stepId).orElse(null);
+        if (existing == null || existing.getOutputJson() == null) {
+            return output;
+        }
+        JsonNode previous = jsons.read(existing.getOutputJson());
+        if (previous != null && previous.isObject() && previous.path("results").isArray()) {
+            output.set("results", previous.get("results").deepCopy());
+            output.put("completed", previous.path("completed").asInt(0));
+        }
+        return output;
+    }
+
+    private void saveIteration(ArrayNode results, int index, ObjectNode iteration) {
+        if (results.size() > index) {
+            results.set(index, iteration);
+            return;
+        }
+        while (results.size() < index) {
+            results.addObject();
+        }
+        results.add(iteration);
+    }
+
+    private StepResult runResolvedStep(RunEntity run, JsonNode definition, JsonNode resolvedStep, ObjectNode context, String storedId) {
+        audit.record("step.start", "step", storedId, run.getId(), stepDetail(resolvedStep, null, null, 0));
+        JsonNode resilience = mergeResilience(definition.path("resilience"), resolvedStep.path("resilience"));
+        int maxAttempts = resilience.path("maxAttempts").asInt(properties.getDefaultMaxAttempts());
+        int backoffMs = resilience.path("backoffMs").asInt(properties.getDefaultBackoffMs());
+        double multiplier = resilience.path("backoffMultiplier").asDouble(properties.getDefaultBackoffMultiplier());
+        String connectionId = resolvedStep.path("connectionId").asText(null);
+        StepResult last = StepResult.fail("Step did not run", null);
+        Instant started = Instant.now();
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+                if (connectionId != null) {
+                    circuitBreaker.beforeCall(connectionId);
+                }
+                last = invoke(resolvedStep, context);
+                boolean transportOk = last.success();
+                if (transportOk) {
+                    if (connectionId != null) {
+                        circuitBreaker.onSuccess(connectionId);
+                    }
+                    last = EmptyResultGuard.apply(resolvedStep, last, templates);
+                }
+                if (last.success()) {
+                    Instant finished = Instant.now();
+                    saveStep(run.getId(), storedId, "succeeded", attempt, resolvedStep, last.output(), null, started, finished);
+                    audit.record("step.succeed", "step", storedId, run.getId(), stepDetail(resolvedStep, last.output(), null, attempt));
+                    return last;
+                }
+                if (connectionId != null && !transportOk) {
+                    circuitBreaker.onFailure(connectionId);
+                }
+            } catch (ApiException ex) {
+                last = StepResult.fail(ex.getMessage(), null);
+                if (connectionId != null) {
+                    circuitBreaker.onFailure(connectionId);
+                }
+            } catch (Exception ex) {
+                last = StepResult.fail(ex.getMessage(), null);
+                if (connectionId != null) {
+                    circuitBreaker.onFailure(connectionId);
+                }
+            }
+            audit.record("step.retry", "step", storedId, run.getId(), stepDetail(resolvedStep, last.output(), last.error(), attempt));
+            if (attempt < maxAttempts) {
+                sleep(Math.round(backoffMs * Math.pow(multiplier, attempt - 1)));
+            }
+        }
+        Instant finished = Instant.now();
+        saveStep(run.getId(), storedId, "failed", maxAttempts, resolvedStep, last.output(), last.error(), started, finished);
+        if (resolvedStep.path("continueOnError").asBoolean(false)) {
+            audit.record("step.continue", "step", storedId, run.getId(), stepDetail(resolvedStep, last.output(), last.error(), maxAttempts));
+            return StepResult.ok(last.output() == null ? jsons.mapper().nullNode() : last.output());
+        }
+        audit.record("step.fail", "step", storedId, run.getId(), stepDetail(resolvedStep, last.output(), last.error(), maxAttempts));
+        return last;
     }
 
     private StepResult invoke(JsonNode step, JsonNode context) {

@@ -236,5 +236,42 @@
         }
       ]
     }
+  },
+  {
+    "id": "array-notify",
+    "name": "Notify each search result",
+    "description": "Reads an array response, uses the first item, then runs the next call once per array item.",
+    "definition": {
+      "resilience": { "maxAttempts": 1 },
+      "steps": [
+        {
+          "id": "search",
+          "type": "rest",
+          "connectionId": "local-mock",
+          "method": "GET",
+          "path": "/mock/search",
+          "query": { "q": "{{input.q}}" },
+          "failOnEmpty": true
+        },
+        {
+          "id": "notifyEach",
+          "forEach": "{{steps.search.body}}",
+          "as": "person",
+          "steps": [
+            {
+              "id": "notify",
+              "type": "rest",
+              "connectionId": "local-mock",
+              "method": "POST",
+              "path": "/mock/shipments",
+              "body": {
+                "orderId": "{{person.id}}",
+                "customerEmail": "{{person.name}}"
+              }
+            }
+          ]
+        }
+      ]
+    }
   }
 ]

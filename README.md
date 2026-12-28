@@ -18,6 +18,7 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - Resume of a paused or failed run that continues from the checkpoint and skips steps that already succeeded
 - Retries with backoff, timeouts, and a per-connection circuit breaker
 - Optional `failOnEmpty` so HTTP 200 with an empty array can be tracked as a failed step
+- Array responses, indexed mapping such as `{{steps.search.body.0.id}}`, and `forEach` over arrays
 - An audit log for configuration changes, runs, step input and output, retries, pauses, and resumes, with secrets trimmed
 
 ## Run locally
@@ -101,7 +102,7 @@ A REST step stores this shape:
 }
 ```
 
-Call 2 reads `steps.fetchOrder.body.customerId`. A database select stores `rows`, so the next step can use `{{steps.findCustomer.rows.0.email}}`. A script stores parsed stdout under `output`. An Active Directory search stores `entries`, `count`, and `first`, so the next step can use `{{steps.findUser.first.attributes.mail}}` or `{{steps.findUser.entries.0.dn}}`.
+Call 2 reads `steps.fetchOrder.body.customerId`. A database select stores `rows`, so the next step can use `{{steps.findCustomer.rows.0.email}}`. A script stores parsed stdout under `output`. An Active Directory search stores `entries`, `count`, and `first`, so the next step can use `{{steps.findUser.first.attributes.mail}}` or `{{steps.findUser.entries.0.dn}}`. When a call returns an array, keep the whole array with `{{steps.search.body}}` or read one element with `{{steps.search.body.0.id}}`.
 
 ### Example chain
 
@@ -289,6 +290,47 @@ Some APIs return HTTP 200 with an empty array. By default that is a successful s
 ```
 
 You can also pass a path string, such as `"failOnEmpty": "rows"` for a database select or `"failOnEmpty": "entries"` for an Active Directory search. An empty array fails the step with `Empty result at body` (or the configured path). The HTTP 200 payload is still stored on the failed step. Resume reruns only that failed step.
+
+### Array responses
+
+A REST body, database `rows`, or Active Directory `entries` can be an array. Later steps can:
+
+- keep the whole array: `"body": "{{steps.search.body}}"`
+- read one element: `{{steps.search.body.0.id}}` or `{{steps.findCustomer.rows.0.email}}`
+- run the next calls once per item with `forEach`
+
+```json
+{
+  "id": "notifyEach",
+  "forEach": "{{steps.search.body}}",
+  "as": "person",
+  "steps": [
+    {
+      "id": "notify",
+      "type": "rest",
+      "connectionId": "local-mock",
+      "method": "POST",
+      "path": "/mock/shipments",
+      "body": {
+        "orderId": "{{person.id}}",
+        "customerEmail": "{{person.name}}"
+      }
+    }
+  ]
+}
+```
+
+Inside the loop, `{{item}}` and `{{index}}` are also available. `as` sets the item name, here `person`. The `forEach` step stores `count`, `completed`, and `results`. Each result keeps that item and the inner step outputs, so a later step can read `{{steps.notifyEach.results.0.steps.notify.body.shipmentId}}`.
+
+If a `forEach` run fails or pauses, resume continues from the unfinished item and skips inner steps that already succeeded. Set `failOnEmpty: true` on the `forEach` step to fail when the array is empty.
+
+The sample workflow `array-notify` searches `/mock/search?q=all`, then posts one shipment per result:
+
+```bash
+curl -s http://127.0.0.1:43147/api/workflows/array-notify/runs \
+  -H 'Content-Type: application/json' \
+  -d '{ "action": "start", "input": { "q": "all" } }'
+```
 
 The sample workflow `empty-search` fails when `/mock/search` returns `[]`:
 

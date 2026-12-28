@@ -204,6 +204,72 @@ class ChainEngineTest {
     }
 
     @Test
+    void mapsAndIteratesArrayResponses() throws Exception {
+        post("/api/connections", """
+                {
+                  "id": "array-mock",
+                  "name": "Array mock",
+                  "kind": "rest",
+                  "config": { "baseUrl": "http://127.0.0.1:%d", "auth": { "type": "none" } }
+                }
+                """.formatted(port));
+        post("/api/workflows", """
+                {
+                  "id": "array-chain",
+                  "name": "Array chain",
+                  "definition": {
+                    "resilience": { "maxAttempts": 1, "backoffMs": 10 },
+                    "steps": [
+                      {
+                        "id": "search",
+                        "type": "rest",
+                        "connectionId": "array-mock",
+                        "method": "GET",
+                        "path": "/mock/search",
+                        "query": { "q": "all" },
+                        "failOnEmpty": true
+                      },
+                      {
+                        "id": "firstId",
+                        "type": "rest",
+                        "connectionId": "array-mock",
+                        "method": "GET",
+                        "path": "/mock/orders/{{steps.search.body.0.id}}"
+                      },
+                      {
+                        "id": "notifyEach",
+                        "forEach": "{{steps.search.body}}",
+                        "as": "person",
+                        "steps": [
+                          {
+                            "id": "notify",
+                            "type": "rest",
+                            "connectionId": "array-mock",
+                            "method": "POST",
+                            "path": "/mock/shipments",
+                            "body": {
+                              "orderId": "{{person.id}}",
+                              "customerEmail": "{{person.name}}"
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                }
+                """);
+
+        JsonNode run = post("/api/workflows/array-chain/runs", "{ \"action\": \"start\", \"input\": {} }");
+        assertEquals("succeeded", run.path("status").asText());
+        assertEquals("riley.chen", run.path("context").path("steps").path("search").path("body").get(0).path("id").asText());
+        assertEquals("riley.chen", run.path("context").path("steps").path("firstId").path("body").path("id").asText());
+        assertEquals(2, run.path("context").path("steps").path("notifyEach").path("count").asInt());
+        assertEquals(2, run.path("context").path("steps").path("notifyEach").path("completed").asInt());
+        assertEquals("shp-riley.chen", run.path("context").path("steps").path("notifyEach").path("results").get(0).path("steps").path("notify").path("body").path("shipmentId").asText());
+        assertEquals("shp-morgan.lee", run.path("context").path("steps").path("notifyEach").path("results").get(1).path("steps").path("notify").path("body").path("shipmentId").asText());
+    }
+
+    @Test
     void auditsStepInputAndOutputAndRedactsSecrets() throws Exception {
         post("/api/connections", """
                 {

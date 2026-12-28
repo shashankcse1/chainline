@@ -21,6 +21,19 @@ class TemplateResolverTest {
     }
 
     @Test
+    void preservesArrayAndReadsIndexedItems() {
+        ObjectNode context = mapper.createObjectNode();
+        var body = context.putObject("steps").putObject("search").putArray("body");
+        body.addObject().put("id", "riley.chen").put("name", "Riley Chen");
+        body.addObject().put("id", "morgan.lee").put("name", "Morgan Lee");
+
+        var whole = resolver.resolve(mapper.valueToTree("{{steps.search.body}}"), context);
+        assertEquals(2, whole.size());
+        assertEquals("riley.chen", resolver.lookup("steps.search.body.0.id", context).asText());
+        assertEquals("Morgan Lee", resolver.resolve(mapper.valueToTree("{{steps.search.body.1.name}}"), context).asText());
+    }
+
+    @Test
     void interpolatesPathInsideText() {
         ObjectNode context = mapper.createObjectNode();
         context.putObject("input").put("orderId", "1001");

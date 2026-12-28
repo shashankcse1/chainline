@@ -39,10 +39,17 @@ public class MockController {
         if (q.isBlank() || "missing".equals(q)) {
             return List.of();
         }
+        if ("all".equals(q)) {
+            return List.of(person("riley.chen", "Riley Chen"), person("morgan.lee", "Morgan Lee"));
+        }
+        return List.of(person(q, "Riley Chen"));
+    }
+
+    private ObjectNode person(String id, String name) {
         ObjectNode match = JsonNodeFactory.instance.objectNode();
-        match.put("id", q);
-        match.put("name", "Riley Chen");
-        return List.of(match);
+        match.put("id", id);
+        match.put("name", name);
+        return match;
     }
 
     @GetMapping("/collections")
