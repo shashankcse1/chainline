@@ -617,6 +617,179 @@ class ChainEngineTest {
     }
 
     @Test
+    void supportsIfElseAndSwitchStepsAndResponseBranches() throws Exception {
+        post("/api/connections", """
+                {
+                  "id": "branch-mock",
+                  "name": "Branch mock",
+                  "kind": "rest",
+                  "config": { "baseUrl": "http://127.0.0.1:%d", "auth": { "type": "none" } }
+                }
+                """.formatted(port));
+        post("/api/workflows", """
+                {
+                  "id": "if-else-chain",
+                  "name": "If else chain",
+                  "definition": {
+                    "resilience": { "maxAttempts": 1, "backoffMs": 10 },
+                    "steps": [
+                      {
+                        "id": "search",
+                        "type": "rest",
+                        "connectionId": "branch-mock",
+                        "method": "GET",
+                        "path": "/mock/search",
+                        "query": { "q": "{{input.q}}" }
+                      },
+                      {
+                        "id": "upsert",
+                        "if": { "path": "steps.search.body.0.id", "truthy": true },
+                        "then": [
+                          {
+                            "id": "updatePerson",
+                            "type": "rest",
+                            "connectionId": "branch-mock",
+                            "method": "POST",
+                            "path": "/mock/shipments",
+                            "body": { "orderId": "update" }
+                          }
+                        ],
+                        "else": [
+                          {
+                            "id": "createPerson",
+                            "type": "rest",
+                            "connectionId": "branch-mock",
+                            "method": "POST",
+                            "path": "/mock/shipments",
+                            "body": { "orderId": "create" }
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                }
+                """);
+        post("/api/workflows", """
+                {
+                  "id": "switch-chain",
+                  "name": "Switch chain",
+                  "definition": {
+                    "resilience": { "maxAttempts": 1, "backoffMs": 10 },
+                    "response": {
+                      "httpStatus": 200,
+                      "switch": "{{input.status}}",
+                      "cases": [
+                        { "equals": "open", "body": "success" },
+                        { "in": ["closed", "done"], "body": "closed" }
+                      ],
+                      "default": "failure"
+                    },
+                    "steps": [
+                      {
+                        "id": "route",
+                        "switch": "{{input.status}}",
+                        "cases": [
+                          {
+                            "equals": "open",
+                            "steps": [
+                              {
+                                "id": "openPath",
+                                "type": "rest",
+                                "connectionId": "branch-mock",
+                                "method": "GET",
+                                "path": "/mock/status",
+                                "query": { "value": "open" }
+                              }
+                            ]
+                          }
+                        ],
+                        "default": [
+                          {
+                            "id": "defaultPath",
+                            "type": "rest",
+                            "connectionId": "branch-mock",
+                            "method": "GET",
+                            "path": "/mock/status",
+                            "query": { "value": "other" }
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                }
+                """);
+
+        JsonNode updated = post("/api/workflows/if-else-chain/runs", """
+                { "action": "start", "input": { "q": "riley.chen" } }
+                """);
+        assertEquals("succeeded", updated.path("status").asText());
+        assertEquals("then", updated.path("context").path("steps").path("upsert").path("branch").asText());
+        assertEquals("shp-update", updated.path("context").path("steps").path("updatePerson").path("body").path("shipmentId").asText());
+
+        JsonNode created = post("/api/workflows/if-else-chain/runs", """
+                { "action": "start", "input": { "q": "missing" } }
+                """);
+        assertEquals("succeeded", created.path("status").asText());
+        assertEquals("else", created.path("context").path("steps").path("upsert").path("branch").asText());
+        assertEquals("shp-create", created.path("context").path("steps").path("createPerson").path("body").path("shipmentId").asText());
+
+        ResponseEntity<String> open = postEntity("/api/workflows/switch-chain/runs", """
+                { "action": "start", "input": { "status": "open" } }
+                """);
+        assertEquals(200, open.getStatusCode().value());
+        assertEquals("success", mapper.readTree(open.getBody()).asText());
+
+        ResponseEntity<String> closed = postEntity("/api/workflows/switch-chain/runs", """
+                { "action": "start", "input": { "status": "closed" } }
+                """);
+        assertEquals(200, closed.getStatusCode().value());
+        assertEquals("closed", mapper.readTree(closed.getBody()).asText());
+
+        ResponseEntity<String> other = postEntity("/api/workflows/switch-chain/runs", """
+                { "action": "start", "input": { "status": "other" } }
+                """);
+        assertEquals(200, other.getStatusCode().value());
+        assertEquals("failure", mapper.readTree(other.getBody()).asText());
+
+        post("/api/workflows", """
+                {
+                  "id": "response-if-chain",
+                  "name": "Response if chain",
+                  "definition": {
+                    "resilience": { "maxAttempts": 1, "backoffMs": 10 },
+                    "response": {
+                      "httpStatus": 200,
+                      "if": { "path": "run.status", "equals": "succeeded" },
+                      "then": "success",
+                      "else": "failure"
+                    },
+                    "steps": [
+                      {
+                        "id": "search",
+                        "type": "rest",
+                        "connectionId": "branch-mock",
+                        "method": "GET",
+                        "path": "/mock/search",
+                        "query": { "q": "{{input.q}}" },
+                        "failOnEmpty": true
+                      }
+                    ]
+                  }
+                }
+                """);
+        ResponseEntity<String> responseThen = postEntity("/api/workflows/response-if-chain/runs", """
+                { "action": "start", "input": { "q": "riley.chen" } }
+                """);
+        assertEquals(200, responseThen.getStatusCode().value());
+        assertEquals("success", mapper.readTree(responseThen.getBody()).asText());
+        ResponseEntity<String> responseElse = postEntity("/api/workflows/response-if-chain/runs", """
+                { "action": "start", "input": { "q": "missing" } }
+                """);
+        assertEquals(200, responseElse.getStatusCode().value());
+        assertEquals("failure", mapper.readTree(responseElse.getBody()).asText());
+    }
+
+    @Test
     void auditsStepInputAndOutputAndRedactsSecrets() throws Exception {
         post("/api/connections", """
                 {

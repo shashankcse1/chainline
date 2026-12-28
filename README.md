@@ -34,7 +34,8 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - Optional parameterized SQL `query` and `execute` operations
 - Saved bash or PowerShell scripts, with step arguments passed as JSON on stdin
 - Sequential chaining of any combination of those step types
-- Control flow: `if`/`else`, `switch`, `parallel` with join, sub-workflows, nested `forEach`, and compensation
+- Control flow: `if`/`else` and `switch` steps, including branches inside a workflow and on the caller response
+- Parallel calls with join, sub-workflows, nested `forEach`, and compensation
 - Template mapping such as `{{input.orderId}}`, `{{steps.fetchOrder.body.customerId}}`, and `{{steps.search.body.0.id}}`
 - Config-only `map` steps, `assert` rules, REST or database pagination, and poll-until
 - Array responses and nested `forEach` over arrays
@@ -409,8 +410,8 @@ The sample `orders-mysql` connection uses `${ORDERS_MYSQL_PASSWORD}`. Export tha
 | `mysql`, `sqlserver`, `snowflake`, `database` | `connectionId` | Table, procedure, or SQL |
 | `ad`, `jndi`, `ldap` | `connectionId` | Active Directory JNDI call |
 | `script` | `connectionId`, `scriptId` | bash or PowerShell |
-| `if` | `when` or `if`, plus `then` / `else` | Choose one branch |
-| `switch` | `on`, `cases`, optional `default` | Choose one case |
+| `if` | `if` or `when`, plus `then` / `else` | Choose one branch |
+| `switch` | `switch` or `on`, `cases`, optional `default` | Choose one case |
 | `parallel` | nested `steps` | Run independent children, then join |
 | `workflow` | `workflowId` | Run another workflow as one step |
 | `map` | `value` | Reshape JSON from templates |
@@ -780,15 +781,16 @@ curl -s http://127.0.0.1:43147/api/workflows/nested-notify/runs \
 
 ## Control flow
 
-`when` still skips a single step. These step types choose a path, fan out, or reuse another workflow. Nested steps can themselves be connector calls, loops, maps, or other control-flow steps.
+Chainline supports `if`/`else` and `switch` as workflow steps. A step can branch with `type: "if"` or with `if` / `then` / `else`. A step can route with `type: "switch"` or with `switch` / `cases` / `default`.
+
+`when` on a normal connector step still skips that one step. Nested steps can themselves be connector calls, loops, maps, or other control-flow steps.
 
 ### If / else
 
 ```json
 {
   "id": "upsert",
-  "type": "if",
-  "when": { "path": "steps.search.body.0.id", "truthy": true },
+  "if": { "path": "steps.search.body.0.id", "truthy": true },
   "then": [
     {
       "id": "updatePerson",
@@ -812,7 +814,7 @@ curl -s http://127.0.0.1:43147/api/workflows/nested-notify/runs \
 }
 ```
 
-`when` uses the same rules as a skip condition. You can also write the condition as `"if": { ... }`. The unused branch is left out of the run.
+`if` and `when` use the same rules as a skip condition. `"type": "if"` is optional when `then` or `else` is present. The unused branch is left out of the run.
 
 The step output stores `branch` as `then` or `else`, plus the branch step results:
 
@@ -832,8 +834,7 @@ Later steps can read `{{steps.updatePerson.body.shipmentId}}` or `{{steps.upsert
 ```json
 {
   "id": "route",
-  "type": "switch",
-  "on": "{{input.status}}",
+  "switch": "{{input.status}}",
   "cases": [
     {
       "equals": "open",
@@ -875,9 +876,23 @@ Later steps can read `{{steps.updatePerson.body.shipmentId}}` or `{{steps.upsert
 }
 ```
 
-`on` can be a template such as `{{input.status}}` or a context path such as `input.status`. Cases are checked in order. A case matches `equals`, `in`, or `when`. If no case matches, `default` runs.
+`switch` or `on` can be a template such as `{{input.status}}` or a context path such as `input.status`. `"type": "switch"` is optional when `cases` is present. Cases are checked in order. A case matches `equals`, `in`, or `when`. If no case matches, `default` runs.
 
 The step output stores `on`, `branch`, and the chosen case steps. Later steps can read `{{steps.openPath.body.status}}` or `{{steps.route.steps.openPath.body.status}}`.
+
+The samples `if-else`, `switch-route`, and `branch-and-switch` show these branches:
+
+```bash
+curl -s http://127.0.0.1:43147/api/workflows/if-else/runs \
+  -H 'Content-Type: application/json' \
+  -d '{ "action": "start", "input": { "q": "riley.chen" } }'
+```
+
+```bash
+curl -s http://127.0.0.1:43147/api/workflows/switch-route/runs \
+  -H 'Content-Type: application/json' \
+  -d '{ "action": "start", "input": { "status": "open" } }'
+```
 
 The sample `branch-and-switch` searches, updates or creates, then routes on `input.status`:
 
@@ -1219,6 +1234,29 @@ Always return one static value:
 }
 ```
 
+The caller response can also use `if`/`else` or `switch`:
+
+```json
+"response": {
+  "httpStatus": 200,
+  "if": { "path": "run.status", "equals": "succeeded" },
+  "then": "success",
+  "else": "failure"
+}
+```
+
+```json
+"response": {
+  "httpStatus": 200,
+  "switch": "{{input.status}}",
+  "cases": [
+    { "equals": "open", "body": "success" },
+    { "in": ["closed", "done"], "body": "closed" }
+  ],
+  "default": "failure"
+}
+```
+
 `success`, `failure`, and `body` can also be an object. Templates can read the run input, step output, and run status:
 
 ```json
@@ -1381,13 +1419,15 @@ The engine still keeps the full checkpoint internally so pause and resume can co
 | `resume-gate` | Failure checkpoint and body resume | Built-in mocks |
 | `empty-search` | HTTP 200 with `[]` treated as failure | Built-in mocks |
 | `array-notify` | Array mapping and `forEach` | Built-in mocks |
+| `if-else` | `if`/`else` update or create | Built-in mocks |
+| `switch-route` | `switch` on `input.status`, with a switched caller response | Built-in mocks |
 | `branch-and-switch` | `if`/`else` and `switch` | Built-in mocks |
 | `parallel-lookups` | Parallel REST lookups, join, and `map` | Built-in mocks |
 | `page-and-poll` | Pagination and poll-until | Built-in mocks |
 | `nested-notify` | Nested `forEach` and a sub-workflow | Built-in mocks |
 | `compensate-shipment` | Undo a shipment after a later ERP failure | Built-in mocks |
 | `notify-person` | Reusable child workflow | Built-in mocks |
-| `static-response` | HTTP 200 with `success` or `failure` | Built-in mocks |
+| `static-response` | HTTP 200 with `if`/`else` returning `success` or `failure` | Built-in mocks |
 | `ad-user-lookup` | AD search, then REST | Real `corp-ad` host and password |
 | `mysql-table-lookup` | MySQL table select | `ORDERS_MYSQL_PASSWORD` or a saved password |
 | `sqlserver-procedure` | SQL Server stored procedure | Real `erp-sqlserver` password |

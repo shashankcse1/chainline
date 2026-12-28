@@ -524,8 +524,9 @@
       "resilience": { "maxAttempts": 1 },
       "response": {
         "httpStatus": 200,
-        "success": "success",
-        "failure": "failure"
+        "if": { "path": "run.status", "equals": "succeeded" },
+        "then": "success",
+        "else": "failure"
       },
       "steps": [
         {
@@ -536,6 +537,109 @@
           "path": "/mock/search",
           "query": { "q": "{{input.q}}" },
           "failOnEmpty": true
+        }
+      ]
+    }
+  },
+  {
+    "id": "if-else",
+    "name": "If else branch",
+    "description": "Updates when a search result exists, otherwise creates.",
+    "definition": {
+      "resilience": { "maxAttempts": 1 },
+      "steps": [
+        {
+          "id": "search",
+          "type": "rest",
+          "connectionId": "local-mock",
+          "method": "GET",
+          "path": "/mock/search",
+          "query": { "q": "{{input.q}}" }
+        },
+        {
+          "id": "upsert",
+          "if": { "path": "steps.search.body.0.id", "truthy": true },
+          "then": [
+            {
+              "id": "updatePerson",
+              "type": "rest",
+              "connectionId": "local-mock",
+              "method": "POST",
+              "path": "/mock/shipments",
+              "body": { "orderId": "{{steps.search.body.0.id}}", "customerEmail": "update" }
+            }
+          ],
+          "else": [
+            {
+              "id": "createPerson",
+              "type": "rest",
+              "connectionId": "local-mock",
+              "method": "POST",
+              "path": "/mock/shipments",
+              "body": { "orderId": "{{input.q}}", "customerEmail": "create" }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "switch-route",
+    "name": "Switch route",
+    "description": "Chooses a path from input.status.",
+    "definition": {
+      "resilience": { "maxAttempts": 1 },
+      "response": {
+        "httpStatus": 200,
+        "switch": "{{input.status}}",
+        "cases": [
+          { "equals": "open", "body": "success" },
+          { "in": ["closed", "done"], "body": "closed" }
+        ],
+        "default": "failure"
+      },
+      "steps": [
+        {
+          "id": "route",
+          "switch": "{{input.status}}",
+          "cases": [
+            {
+              "equals": "open",
+              "steps": [
+                {
+                  "id": "openPath",
+                  "type": "rest",
+                  "connectionId": "local-mock",
+                  "method": "GET",
+                  "path": "/mock/status",
+                  "query": { "value": "open" }
+                }
+              ]
+            },
+            {
+              "in": ["closed", "done"],
+              "steps": [
+                {
+                  "id": "closedPath",
+                  "type": "rest",
+                  "connectionId": "local-mock",
+                  "method": "GET",
+                  "path": "/mock/status",
+                  "query": { "value": "closed" }
+                }
+              ]
+            }
+          ],
+          "default": [
+            {
+              "id": "defaultPath",
+              "type": "rest",
+              "connectionId": "local-mock",
+              "method": "GET",
+              "path": "/mock/status",
+              "query": { "value": "other" }
+            }
+          ]
         }
       ]
     }

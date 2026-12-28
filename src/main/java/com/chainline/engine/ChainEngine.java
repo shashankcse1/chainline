@@ -370,7 +370,7 @@ public class ChainEngine {
     }
 
     private StepOutcome runSwitch(Exec exec, JsonNode step, String storedId, String stepId, JsonNode definition) {
-        JsonNode on = resolveSwitchValue(step.get("on"), exec.context);
+        JsonNode on = resolveSwitchValue(step.has("on") ? step.get("on") : step.get("switch"), exec.context);
         JsonNode cases = step.path("cases");
         JsonNode matchedSteps = null;
         String matched = "default";
@@ -1164,7 +1164,15 @@ public class ChainEngine {
         if (step.has("forEach") || "foreach".equalsIgnoreCase(step.path("type").asText(""))) {
             return "foreach";
         }
-        return step.path("type").asText("").toLowerCase(Locale.ROOT);
+        String type = step.path("type").asText("").toLowerCase(Locale.ROOT);
+        if ("if".equals(type) || "ifelse".equals(type) || "if-else".equals(type)
+                || step.has("then") || step.has("else") || (step.has("if") && !step.has("connectionId"))) {
+            return "if";
+        }
+        if ("switch".equals(type) || step.has("cases") || (step.has("switch") && !step.has("connectionId"))) {
+            return "switch";
+        }
+        return type;
     }
 
     private int countSteps(JsonNode steps) {
