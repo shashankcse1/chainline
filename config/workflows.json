@@ -1,0 +1,185 @@
+[
+  {
+    "id": "fulfill-order",
+    "name": "Fulfill order",
+    "description": "REST lookup, script transform, then REST create. Later steps read earlier outputs.",
+    "definition": {
+      "resilience": {
+        "timeoutMs": 8000,
+        "maxAttempts": 3,
+        "backoffMs": 200,
+        "backoffMultiplier": 2
+      },
+      "steps": [
+        {
+          "id": "fetchOrder",
+          "name": "Fetch order",
+          "type": "rest",
+          "connectionId": "local-mock",
+          "method": "GET",
+          "path": "/mock/orders/{{input.orderId}}"
+        },
+        {
+          "id": "fetchCustomer",
+          "name": "Fetch customer",
+          "type": "rest",
+          "connectionId": "local-mock",
+          "method": "GET",
+          "path": "/mock/customers/{{steps.fetchOrder.body.customerId}}"
+        },
+        {
+          "id": "buildShipment",
+          "name": "Build shipment",
+          "type": "script",
+          "connectionId": "local-shell",
+          "scriptId": "build-shipment",
+          "args": {
+            "order": "{{steps.fetchOrder.body}}",
+            "customer": "{{steps.fetchCustomer.body}}"
+          }
+        },
+        {
+          "id": "createShipment",
+          "name": "Create shipment",
+          "type": "rest",
+          "connectionId": "local-mock",
+          "method": "POST",
+          "path": "/mock/shipments",
+          "body": "{{steps.buildShipment.output}}"
+        }
+      ]
+    }
+  },
+  {
+    "id": "retry-unstable",
+    "name": "Retry unstable service",
+    "description": "Shows automatic retries against a service that fails twice and then succeeds.",
+    "definition": {
+      "resilience": {
+        "maxAttempts": 3,
+        "backoffMs": 100,
+        "backoffMultiplier": 1
+      },
+      "steps": [
+        {
+          "id": "callUnstable",
+          "type": "rest",
+          "connectionId": "local-mock",
+          "method": "GET",
+          "path": "/mock/unstable",
+          "query": { "key": "retry-demo" }
+        }
+      ]
+    }
+  },
+  {
+    "id": "resume-gate",
+    "name": "Resume after gate failure",
+    "description": "Fails while the mock gate is closed. Open the gate, then resume to rerun only the failed step.",
+    "definition": {
+      "resilience": {
+        "maxAttempts": 1,
+        "backoffMs": 50
+      },
+      "steps": [
+        {
+          "id": "fetchOrder",
+          "type": "rest",
+          "connectionId": "local-mock",
+          "method": "GET",
+          "path": "/mock/orders/{{input.orderId}}"
+        },
+        {
+          "id": "passGate",
+          "type": "rest",
+          "connectionId": "local-mock",
+          "method": "GET",
+          "path": "/mock/gate"
+        }
+      ]
+    }
+  },
+  {
+    "id": "mysql-table-lookup",
+    "name": "MySQL table lookup",
+    "description": "Selects a customer row from MySQL. Fill in the orders-mysql password before running.",
+    "definition": {
+      "steps": [
+        {
+          "id": "findCustomer",
+          "type": "mysql",
+          "connectionId": "orders-mysql",
+          "operation": "table",
+          "table": {
+            "action": "select",
+            "name": "customers",
+            "columns": ["id", "email", "name"],
+            "where": { "id": "{{input.customerId}}" },
+            "limit": 1
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "sqlserver-procedure",
+    "name": "SQL Server stored procedure",
+    "description": "Calls a SQL Server stored procedure with mapped inputs from the run payload.",
+    "definition": {
+      "steps": [
+        {
+          "id": "createShipment",
+          "type": "sqlserver",
+          "connectionId": "erp-sqlserver",
+          "operation": "procedure",
+          "procedure": {
+            "schema": "dbo",
+            "name": "usp_CreateShipment",
+            "parameters": [
+              { "name": "OrderId", "mode": "IN", "value": "{{input.orderId}}" },
+              { "name": "ShipmentId", "mode": "OUT", "sqlType": "VARCHAR" }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "snowflake-table-and-procedure",
+    "name": "Snowflake table and procedure",
+    "description": "Reads a Snowflake table, then calls a stored procedure with the first row.",
+    "definition": {
+      "steps": [
+        {
+          "id": "readOrders",
+          "type": "snowflake",
+          "connectionId": "warehouse-snowflake",
+          "operation": "table",
+          "table": {
+            "schema": "PUBLIC",
+            "action": "select",
+            "name": "ORDERS",
+            "columns": ["ORDER_ID", "CUSTOMER_ID", "STATUS"],
+            "where": [
+              { "column": "STATUS", "op": "=", "value": "{{input.status}}" }
+            ],
+            "limit": 25
+          }
+        },
+        {
+          "id": "markExported",
+          "type": "snowflake",
+          "connectionId": "warehouse-snowflake",
+          "operation": "procedure",
+          "procedure": {
+            "schema": "PUBLIC",
+            "name": "MARK_ORDER_EXPORTED",
+            "parameters": [
+              { "name": "ORDER_ID", "mode": "IN", "value": "{{steps.readOrders.rows.0.ORDER_ID}}" }
+            ]
+          }
+        }
+      ]
+    }
+  }
+]

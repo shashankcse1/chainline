@@ -1,0 +1,9 @@
+[
+  {
+    "id": "build-shipment",
+    "name": "Build shipment payload",
+    "runtime": "bash",
+    "timeoutMs": 8000,
+    "source": "python3 -c '\nimport json,sys\ndata=json.load(sys.stdin)\norder=data[\"args\"][\"order\"]\ncustomer=data[\"args\"][\"customer\"]\nprint(json.dumps({\n  \"orderId\": order[\"id\"],\n  \"customerEmail\": customer[\"email\"],\n  \"shipTo\": customer[\"name\"],\n  \"items\": order[\"items\"]\n}))\n'"
+  }
+]

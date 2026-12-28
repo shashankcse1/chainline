@@ -1,0 +1,24 @@
+server:
+  port: 0
+
+spring:
+  datasource:
+    url: jdbc:h2:mem:chainline;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+  jpa:
+    hibernate:
+      ddl-auto: create-drop
+    open-in-view: false
+
+chainline:
+  config-dir: ./config
+  max-steps: 50
+  max-payload-bytes: 1048576
+  default-timeout-ms: 8000
+  default-max-attempts: 3
+  default-backoff-ms: 50
+  default-backoff-multiplier: 1.0
+  circuit-failure-threshold: 5
+  circuit-reset-ms: 30000

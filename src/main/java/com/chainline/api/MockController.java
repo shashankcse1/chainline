@@ -1,0 +1,103 @@
+package com.chainline.api;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+@RequestMapping("/mock")
+public class MockController {
+    private final Map<String, AtomicInteger> attempts = new ConcurrentHashMap<>();
+    private volatile boolean gateOpen = false;
+
+    @GetMapping("/orders/{id}")
+    public ObjectNode order(@PathVariable String id) {
+        ObjectNode order = JsonNodeFactory.instance.objectNode();
+        order.put("id", id);
+        order.put("customerId", "c-9");
+        order.put("total", 128.4);
+        order.putArray("items").addObject().put("sku", "SKU-22").put("qty", 2);
+        return order;
+    }
+
+    @GetMapping("/customers/{id}")
+    public ObjectNode customer(@PathVariable String id) {
+        ObjectNode customer = JsonNodeFactory.instance.objectNode();
+        customer.put("id", id);
+        customer.put("name", "Riley Chen");
+        customer.put("email", "riley.chen@examplecorp.com");
+        return customer;
+    }
+
+    @PostMapping("/shipments")
+    public ObjectNode shipment(@RequestBody JsonNode body) {
+        ObjectNode shipment = JsonNodeFactory.instance.objectNode();
+        shipment.put("shipmentId", "shp-" + body.path("orderId").asText("unknown"));
+        shipment.put("status", "created");
+        shipment.set("request", body);
+        return shipment;
+    }
+
+    @PutMapping("/inventory")
+    public ObjectNode inventory(@RequestBody JsonNode body) {
+        ObjectNode result = JsonNodeFactory.instance.objectNode();
+        result.put("updated", true);
+        result.set("request", body);
+        return result;
+    }
+
+    @GetMapping("/unstable")
+    public ResponseEntity<ObjectNode> unstable(@RequestParam(defaultValue = "default") String key) {
+        int attempt = attempts.computeIfAbsent(key, ignored -> new AtomicInteger()).incrementAndGet();
+        ObjectNode body = JsonNodeFactory.instance.objectNode();
+        body.put("attempt", attempt);
+        if (attempt < 3) {
+            body.put("status", "unavailable");
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(body);
+        }
+        body.put("status", "ready");
+        return ResponseEntity.ok(body);
+    }
+
+    @PostMapping("/unstable/reset")
+    public Map<String, String> reset(@RequestParam(defaultValue = "default") String key) {
+        attempts.remove(key);
+        return Map.of("reset", key);
+    }
+
+    @GetMapping("/gate")
+    public ResponseEntity<ObjectNode> gate() {
+        ObjectNode body = JsonNodeFactory.instance.objectNode();
+        if (!gateOpen) {
+            body.put("status", "closed");
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
+        }
+        body.put("status", "open");
+        return ResponseEntity.ok(body);
+    }
+
+    @PostMapping("/gate/open")
+    public Map<String, Object> openGate() {
+        gateOpen = true;
+        return Map.of("open", true);
+    }
+
+    @PostMapping("/gate/close")
+    public Map<String, Object> closeGate() {
+        gateOpen = false;
+        return Map.of("open", false);
+    }
+}

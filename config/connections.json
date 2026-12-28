@@ -1,0 +1,67 @@
+[
+  {
+    "id": "local-mock",
+    "name": "Local mock REST APIs",
+    "kind": "rest",
+    "config": {
+      "baseUrl": "http://127.0.0.1:43147",
+      "timeoutMs": 8000,
+      "healthPath": "/health",
+      "auth": { "type": "none" },
+      "defaultHeaders": {
+        "Accept": "application/json"
+      }
+    }
+  },
+  {
+    "id": "local-shell",
+    "name": "Local shell runtime",
+    "kind": "script",
+    "config": {
+      "runtime": "bash"
+    }
+  },
+  {
+    "id": "orders-mysql",
+    "name": "Orders MySQL",
+    "kind": "mysql",
+    "config": {
+      "host": "127.0.0.1",
+      "port": 3306,
+      "database": "orders",
+      "username": "orders_app",
+      "password": "",
+      "ssl": false,
+      "timeoutMs": 10000
+    }
+  },
+  {
+    "id": "erp-sqlserver",
+    "name": "ERP SQL Server",
+    "kind": "sqlserver",
+    "config": {
+      "host": "127.0.0.1",
+      "port": 1433,
+      "database": "erp",
+      "username": "erp_app",
+      "password": "",
+      "ssl": true,
+      "timeoutMs": 10000
+    }
+  },
+  {
+    "id": "warehouse-snowflake",
+    "name": "Warehouse Snowflake",
+    "kind": "snowflake",
+    "config": {
+      "account": "example-account",
+      "warehouse": "COMPUTE_WH",
+      "database": "ANALYTICS",
+      "schema": "PUBLIC",
+      "role": "SYSADMIN",
+      "username": "chainline",
+      "password": "",
+      "timeoutMs": 15000
+    }
+  }
+]

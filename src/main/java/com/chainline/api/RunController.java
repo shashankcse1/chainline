@@ -1,0 +1,35 @@
+package com.chainline.api;
+
+import com.chainline.engine.ChainEngine;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.util.List;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+@RequestMapping("/api/runs")
+public class RunController {
+    private final ChainEngine engine;
+
+    public RunController(ChainEngine engine) {
+        this.engine = engine;
+    }
+
+    @GetMapping
+    public List<ObjectNode> list() {
+        return engine.listRuns();
+    }
+
+    @GetMapping("/{id}")
+    public ObjectNode get(@PathVariable String id) {
+        return engine.getRun(id);
+    }
+
+    @PostMapping("/{id}/resume")
+    public ObjectNode resume(@PathVariable String id) {
+        return engine.resume(id);
+    }
+}

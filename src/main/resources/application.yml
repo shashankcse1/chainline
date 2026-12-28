@@ -1,0 +1,36 @@
+server:
+  port: 43147
+
+spring:
+  application:
+    name: chainline
+  datasource:
+    url: jdbc:h2:file:./data/chainline;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;AUTO_SERVER=TRUE
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+  jpa:
+    hibernate:
+      ddl-auto: update
+    open-in-view: false
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+  h2:
+    console:
+      enabled: false
+
+chainline:
+  config-dir: ./config
+  max-steps: 50
+  max-payload-bytes: 1048576
+  default-timeout-ms: 15000
+  default-max-attempts: 3
+  default-backoff-ms: 400
+  default-backoff-multiplier: 2.0
+  circuit-failure-threshold: 5
+  circuit-reset-ms: 30000
