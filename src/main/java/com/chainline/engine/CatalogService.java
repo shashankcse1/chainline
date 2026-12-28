@@ -6,6 +6,7 @@ import com.chainline.connector.JdbcConnector;
 import com.chainline.connector.JndiConnector;
 import com.chainline.connector.RestConnector;
 import com.chainline.connector.StepResult;
+import com.chainline.domain.EnvSecrets;
 import com.chainline.domain.Ids;
 import com.chainline.domain.Jsons;
 import com.chainline.domain.SecretRedactor;
@@ -38,6 +39,7 @@ public class CatalogService {
     private final RestConnector restConnector;
     private final JdbcConnector jdbcConnector;
     private final JndiConnector jndiConnector;
+    private final EnvSecrets envSecrets;
 
     public CatalogService(
             ConnectionRepository connections,
@@ -48,7 +50,8 @@ public class CatalogService {
             AuditService audit,
             RestConnector restConnector,
             JdbcConnector jdbcConnector,
-            JndiConnector jndiConnector) {
+            JndiConnector jndiConnector,
+            EnvSecrets envSecrets) {
         this.connections = connections;
         this.scripts = scripts;
         this.workflows = workflows;
@@ -58,6 +61,7 @@ public class CatalogService {
         this.restConnector = restConnector;
         this.jdbcConnector = jdbcConnector;
         this.jndiConnector = jndiConnector;
+        this.envSecrets = envSecrets;
     }
 
     public List<ObjectNode> listConnections() {
@@ -115,7 +119,7 @@ public class CatalogService {
 
     public ObjectNode testConnection(String id) {
         ConnectionEntity entity = requireConnection(id);
-        JsonNode config = jsons.read(entity.getConfigJson());
+        JsonNode config = envSecrets.resolve(jsons.read(entity.getConfigJson()));
         StepResult result = switch (entity.getKind()) {
             case "rest" -> restConnector.test(config);
             case "mysql", "sqlserver", "snowflake" -> jdbcConnector.test(entity.getKind(), config);

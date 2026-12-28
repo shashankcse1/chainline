@@ -104,8 +104,30 @@ public class JdbcConnector {
     private StepResult insert(String dialect, Connection connection, JsonNode table, String qualified, int timeoutSec)
             throws SQLException {
         JsonNode values = table.get("values");
+        if (values != null && values.isArray()) {
+            if (values.isEmpty()) {
+                throw new IllegalArgumentException("Insert requires a non-empty values array");
+            }
+            int updated = 0;
+            for (JsonNode row : values) {
+                StepResult one = insertRow(dialect, connection, qualified, row, timeoutSec);
+                if (!one.success()) {
+                    return one;
+                }
+                updated += one.output().path("updateCount").asInt();
+            }
+            ObjectNode output = mapper.createObjectNode();
+            output.put("updateCount", updated);
+            output.put("rowCount", values.size());
+            return StepResult.ok(output);
+        }
+        return insertRow(dialect, connection, qualified, values, timeoutSec);
+    }
+
+    private StepResult insertRow(String dialect, Connection connection, String qualified, JsonNode values, int timeoutSec)
+            throws SQLException {
         if (values == null || !values.isObject() || values.isEmpty()) {
-            throw new IllegalArgumentException("Insert requires a values object");
+            throw new IllegalArgumentException("Insert requires a values object or array of objects");
         }
         List<String> columns = new ArrayList<>();
         List<Object> params = new ArrayList<>();

@@ -13,6 +13,7 @@ public class ChainlineProperties {
     private double defaultBackoffMultiplier = 2.0;
     private int circuitFailureThreshold = 5;
     private int circuitResetMs = 30_000;
+    private boolean schedulerEnabled = true;
 
     public String getConfigDir() {
         return configDir;
@@ -84,5 +85,13 @@ public class ChainlineProperties {
 
     public void setCircuitResetMs(int circuitResetMs) {
         this.circuitResetMs = circuitResetMs;
+    }
+
+    public boolean isSchedulerEnabled() {
+        return schedulerEnabled;
+    }
+
+    public void setSchedulerEnabled(boolean schedulerEnabled) {
+        this.schedulerEnabled = schedulerEnabled;
     }
 }

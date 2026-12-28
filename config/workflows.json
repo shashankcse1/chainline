@@ -273,5 +273,247 @@
         }
       ]
     }
+  },
+  {
+    "id": "notify-person",
+    "name": "Notify one person",
+    "description": "Reusable sub-workflow that posts one notification.",
+    "definition": {
+      "resilience": { "maxAttempts": 1 },
+      "steps": [
+        {
+          "id": "notify",
+          "type": "rest",
+          "connectionId": "local-mock",
+          "method": "POST",
+          "path": "/mock/shipments",
+          "body": {
+            "orderId": "{{input.personId}}",
+            "customerEmail": "{{input.name}}"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "branch-and-switch",
+    "name": "Branch and switch",
+    "description": "Uses if/else when a search result exists, then switch on the requested status.",
+    "definition": {
+      "resilience": { "maxAttempts": 1 },
+      "steps": [
+        {
+          "id": "search",
+          "type": "rest",
+          "connectionId": "local-mock",
+          "method": "GET",
+          "path": "/mock/search",
+          "query": { "q": "{{input.q}}" }
+        },
+        {
+          "id": "upsert",
+          "type": "if",
+          "when": { "path": "steps.search.body.0.id", "truthy": true },
+          "then": [
+            {
+              "id": "updatePerson",
+              "type": "rest",
+              "connectionId": "local-mock",
+              "method": "POST",
+              "path": "/mock/shipments",
+              "body": { "orderId": "{{steps.search.body.0.id}}", "customerEmail": "update" }
+            }
+          ],
+          "else": [
+            {
+              "id": "createPerson",
+              "type": "rest",
+              "connectionId": "local-mock",
+              "method": "POST",
+              "path": "/mock/shipments",
+              "body": { "orderId": "{{input.q}}", "customerEmail": "create" }
+            }
+          ]
+        },
+        {
+          "id": "route",
+          "type": "switch",
+          "on": "{{input.status}}",
+          "cases": [
+            {
+              "equals": "open",
+              "steps": [
+                {
+                  "id": "openPath",
+                  "type": "rest",
+                  "connectionId": "local-mock",
+                  "method": "GET",
+                  "path": "/mock/status",
+                  "query": { "value": "open" }
+                }
+              ]
+            },
+            {
+              "in": ["closed", "done"],
+              "steps": [
+                {
+                  "id": "closedPath",
+                  "type": "rest",
+                  "connectionId": "local-mock",
+                  "method": "GET",
+                  "path": "/mock/status",
+                  "query": { "value": "closed" }
+                }
+              ]
+            }
+          ],
+          "default": [
+            {
+              "id": "defaultPath",
+              "type": "rest",
+              "connectionId": "local-mock",
+              "method": "GET",
+              "path": "/mock/status",
+              "query": { "value": "other" }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "parallel-lookups",
+    "name": "Parallel lookups",
+    "description": "Fetches an order and a customer at the same time, then joins both results.",
+    "definition": {
+      "resilience": { "maxAttempts": 1 },
+      "steps": [
+        {
+          "id": "lookups",
+          "type": "parallel",
+          "steps": [
+            {
+              "id": "fetchOrder",
+              "type": "rest",
+              "connectionId": "local-mock",
+              "method": "GET",
+              "path": "/mock/orders/{{input.orderId}}"
+            },
+            {
+              "id": "fetchCustomer",
+              "type": "rest",
+              "connectionId": "local-mock",
+              "method": "GET",
+              "path": "/mock/customers/c-9"
+            }
+          ]
+        },
+        {
+          "id": "shape",
+          "type": "map",
+          "value": {
+            "orderId": "{{steps.lookups.fetchOrder.body.id}}",
+            "customerEmail": "{{steps.lookups.fetchCustomer.body.email}}"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "page-and-poll",
+    "name": "Paginate and poll",
+    "description": "Follows mock pages until next is empty, then polls a job until it is complete.",
+    "definition": {
+      "resilience": { "maxAttempts": 1 },
+      "steps": [
+        {
+          "id": "allRows",
+          "type": "paginate",
+          "connectionId": "local-mock",
+          "method": "GET",
+          "path": "/mock/pages",
+          "query": { "cursor": "{{page.cursor}}" },
+          "items": "body.items",
+          "next": "body.next",
+          "maxPages": 5
+        },
+        {
+          "id": "waitJob",
+          "type": "poll",
+          "connectionId": "local-mock",
+          "method": "GET",
+          "path": "/mock/jobs/{{input.jobId}}",
+          "until": { "path": "body.status", "equals": "complete" },
+          "intervalMs": 50,
+          "maxAttempts": 5
+        }
+      ]
+    }
+  },
+  {
+    "id": "nested-notify",
+    "name": "Nested forEach and sub-workflow",
+    "description": "Walks groups, then people, and calls the reusable notify-person workflow.",
+    "definition": {
+      "resilience": { "maxAttempts": 1 },
+      "steps": [
+        {
+          "id": "eachGroup",
+          "forEach": "{{input.groups}}",
+          "as": "group",
+          "steps": [
+            {
+              "id": "eachPerson",
+              "forEach": "{{group.people}}",
+              "as": "person",
+              "steps": [
+                {
+                  "id": "notify",
+                  "type": "workflow",
+                  "workflowId": "notify-person",
+                  "input": {
+                    "personId": "{{person.id}}",
+                    "name": "{{person.name}}"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "id": "compensate-shipment",
+    "name": "Compensate a shipment",
+    "description": "Creates a shipment, then cancels it if the later ERP call fails.",
+    "definition": {
+      "resilience": { "maxAttempts": 1 },
+      "steps": [
+        {
+          "id": "createShipment",
+          "type": "rest",
+          "connectionId": "local-mock",
+          "method": "POST",
+          "path": "/mock/shipments",
+          "body": { "orderId": "{{input.orderId}}" },
+          "compensate": {
+            "id": "cancelShipment",
+            "type": "rest",
+            "connectionId": "local-mock",
+            "method": "POST",
+            "path": "/mock/shipments/cancel",
+            "body": { "shipmentId": "{{steps.createShipment.body.shipmentId}}" }
+          }
+        },
+        {
+          "id": "postErp",
+          "type": "rest",
+          "connectionId": "local-mock",
+          "method": "GET",
+          "path": "/mock/erp"
+        }
+      ]
+    }
   }
 ]

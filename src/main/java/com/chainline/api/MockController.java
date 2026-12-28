@@ -137,4 +137,51 @@ public class MockController {
         gateOpen = false;
         return Map.of("open", false);
     }
+
+    @GetMapping("/pages")
+    public ObjectNode pages(@RequestParam(defaultValue = "") String cursor) {
+        int page = cursor == null || cursor.isBlank() ? 0 : Integer.parseInt(cursor);
+        ObjectNode body = JsonNodeFactory.instance.objectNode();
+        var items = body.putArray("items");
+        items.addObject().put("id", "row-" + (page * 2 + 1));
+        items.addObject().put("id", "row-" + (page * 2 + 2));
+        if (page < 2) {
+            body.put("next", String.valueOf(page + 1));
+        } else {
+            body.putNull("next");
+        }
+        return body;
+    }
+
+    @GetMapping("/jobs/{id}")
+    public ObjectNode job(@PathVariable String id) {
+        int attempt = attempts.computeIfAbsent("job-" + id, ignored -> new AtomicInteger()).incrementAndGet();
+        ObjectNode body = JsonNodeFactory.instance.objectNode();
+        body.put("id", id);
+        body.put("attempt", attempt);
+        body.put("status", attempt < 3 ? "pending" : "complete");
+        return body;
+    }
+
+    @PostMapping("/shipments/cancel")
+    public ObjectNode cancelShipment(@RequestBody JsonNode body) {
+        ObjectNode result = JsonNodeFactory.instance.objectNode();
+        result.put("cancelled", true);
+        result.put("shipmentId", body.path("shipmentId").asText(""));
+        return result;
+    }
+
+    @GetMapping("/erp")
+    public ResponseEntity<ObjectNode> erp() {
+        ObjectNode body = JsonNodeFactory.instance.objectNode();
+        body.put("status", "unavailable");
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(body);
+    }
+
+    @GetMapping("/status")
+    public ObjectNode status(@RequestParam(defaultValue = "open") String value) {
+        ObjectNode body = JsonNodeFactory.instance.objectNode();
+        body.put("status", value);
+        return body;
+    }
 }

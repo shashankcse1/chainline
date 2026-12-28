@@ -270,6 +270,276 @@ class ChainEngineTest {
     }
 
     @Test
+    void supportsBranchingSwitchParallelMapPaginatePollAndHooks() throws Exception {
+        post("/api/connections", """
+                {
+                  "id": "flow-mock",
+                  "name": "Flow mock",
+                  "kind": "rest",
+                  "config": { "baseUrl": "http://127.0.0.1:%d", "auth": { "type": "none" } }
+                }
+                """.formatted(port));
+        post("/api/workflows", """
+                {
+                  "id": "flow-child",
+                  "name": "Flow child",
+                  "definition": {
+                    "resilience": { "maxAttempts": 1 },
+                    "steps": [
+                      {
+                        "id": "childNotify",
+                        "type": "rest",
+                        "connectionId": "flow-mock",
+                        "method": "POST",
+                        "path": "/mock/shipments",
+                        "body": { "orderId": "{{input.personId}}" }
+                      }
+                    ]
+                  }
+                }
+                """);
+        post("/api/workflows", """
+                {
+                  "id": "flow-chain",
+                  "name": "Flow chain",
+                  "definition": {
+                    "resilience": { "maxAttempts": 1, "backoffMs": 10 },
+                    "steps": [
+                      {
+                        "id": "search",
+                        "type": "rest",
+                        "connectionId": "flow-mock",
+                        "method": "GET",
+                        "path": "/mock/search",
+                        "query": { "q": "{{input.q}}" }
+                      },
+                      {
+                        "id": "upsert",
+                        "type": "if",
+                        "when": { "path": "steps.search.body.0.id", "truthy": true },
+                        "then": [
+                          {
+                            "id": "updatePerson",
+                            "type": "rest",
+                            "connectionId": "flow-mock",
+                            "method": "POST",
+                            "path": "/mock/shipments",
+                            "body": { "orderId": "update" }
+                          }
+                        ],
+                        "else": [
+                          {
+                            "id": "createPerson",
+                            "type": "rest",
+                            "connectionId": "flow-mock",
+                            "method": "POST",
+                            "path": "/mock/shipments",
+                            "body": { "orderId": "create" }
+                          }
+                        ]
+                      },
+                      {
+                        "id": "route",
+                        "type": "switch",
+                        "on": "{{input.status}}",
+                        "cases": [
+                          {
+                            "equals": "open",
+                            "steps": [
+                              {
+                                "id": "openPath",
+                                "type": "rest",
+                                "connectionId": "flow-mock",
+                                "method": "GET",
+                                "path": "/mock/status",
+                                "query": { "value": "open" }
+                              }
+                            ]
+                          }
+                        ],
+                        "default": [
+                          {
+                            "id": "defaultPath",
+                            "type": "rest",
+                            "connectionId": "flow-mock",
+                            "method": "GET",
+                            "path": "/mock/status",
+                            "query": { "value": "other" }
+                          }
+                        ]
+                      },
+                      {
+                        "id": "lookups",
+                        "type": "parallel",
+                        "steps": [
+                          {
+                            "id": "fetchOrder",
+                            "type": "rest",
+                            "connectionId": "flow-mock",
+                            "method": "GET",
+                            "path": "/mock/orders/1001"
+                          },
+                          {
+                            "id": "fetchCustomer",
+                            "type": "rest",
+                            "connectionId": "flow-mock",
+                            "method": "GET",
+                            "path": "/mock/customers/c-9"
+                          }
+                        ]
+                      },
+                      {
+                        "id": "shape",
+                        "type": "map",
+                        "value": {
+                          "orderId": "{{steps.lookups.fetchOrder.body.id}}",
+                          "email": "{{steps.fetchCustomer.body.email}}"
+                        },
+                        "assert": { "path": "orderId", "equals": "1001" }
+                      },
+                      {
+                        "id": "allRows",
+                        "type": "paginate",
+                        "connectionId": "flow-mock",
+                        "method": "GET",
+                        "path": "/mock/pages",
+                        "query": { "cursor": "{{page.cursor}}" },
+                        "items": "body.items",
+                        "next": "body.next",
+                        "maxPages": 5
+                      },
+                      {
+                        "id": "waitJob",
+                        "type": "poll",
+                        "connectionId": "flow-mock",
+                        "method": "GET",
+                        "path": "/mock/jobs/job-1",
+                        "until": { "path": "body.status", "equals": "complete" },
+                        "intervalMs": 20,
+                        "maxAttempts": 5
+                      },
+                      {
+                        "id": "groups",
+                        "forEach": "{{input.groups}}",
+                        "as": "group",
+                        "steps": [
+                          {
+                            "id": "people",
+                            "forEach": "{{group.people}}",
+                            "as": "person",
+                            "steps": [
+                              {
+                                "id": "notify",
+                                "type": "workflow",
+                                "workflowId": "flow-child",
+                                "input": { "personId": "{{person.id}}" }
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                }
+                """);
+
+        JsonNode run = post("/api/workflows/flow-chain/runs", """
+                {
+                  "action": "start",
+                  "input": {
+                    "q": "riley.chen",
+                    "status": "open",
+                    "groups": [ { "people": [ { "id": "p-1" }, { "id": "p-2" } ] } ]
+                  }
+                }
+                """);
+        assertEquals("succeeded", run.path("status").asText(), run.toString());
+        assertEquals("then", run.path("context").path("steps").path("upsert").path("branch").asText());
+        assertEquals("open", run.path("context").path("steps").path("route").path("on").asText());
+        assertEquals("1001", run.path("context").path("steps").path("shape").path("orderId").asText());
+        assertEquals(6, run.path("context").path("steps").path("allRows").path("count").asInt());
+        assertEquals("complete", run.path("context").path("steps").path("waitJob").path("body").path("status").asText());
+        assertEquals(3, run.path("context").path("steps").path("waitJob").path("attempts").asInt());
+        assertEquals("shp-p-2", run.path("context").path("steps").path("groups").path("results").get(0)
+                .path("steps").path("people").path("results").get(1)
+                .path("steps").path("notify").path("steps").path("childNotify").path("body").path("shipmentId").asText());
+
+        JsonNode missing = post("/api/workflows/flow-chain/runs", """
+                { "action": "start", "input": { "q": "missing", "status": "other", "groups": [] } }
+                """);
+        assertEquals("succeeded", missing.path("status").asText(), missing.toString());
+        assertEquals("else", missing.path("context").path("steps").path("upsert").path("branch").asText());
+        assertEquals("other", missing.path("context").path("steps").path("defaultPath").path("body").path("status").asText());
+
+        JsonNode hooked = post("/api/hooks/flow-child", "{ \"personId\": \"hook-1\" }");
+        assertEquals("succeeded", hooked.path("status").asText());
+        assertEquals("shp-hook-1", hooked.path("context").path("steps").path("childNotify").path("body").path("shipmentId").asText());
+    }
+
+    @Test
+    void compensatesEarlierStepsAfterALaterFailure() throws Exception {
+        post("/api/connections", """
+                {
+                  "id": "comp-mock",
+                  "name": "Compensate mock",
+                  "kind": "rest",
+                  "config": { "baseUrl": "http://127.0.0.1:%d", "auth": { "type": "none" } }
+                }
+                """.formatted(port));
+        post("/api/workflows", """
+                {
+                  "id": "comp-chain",
+                  "name": "Compensate chain",
+                  "definition": {
+                    "resilience": { "maxAttempts": 1, "backoffMs": 10 },
+                    "steps": [
+                      {
+                        "id": "createShipment",
+                        "type": "rest",
+                        "connectionId": "comp-mock",
+                        "method": "POST",
+                        "path": "/mock/shipments",
+                        "body": { "orderId": "{{input.orderId}}" },
+                        "compensate": {
+                          "id": "cancelShipment",
+                          "type": "rest",
+                          "connectionId": "comp-mock",
+                          "method": "POST",
+                          "path": "/mock/shipments/cancel",
+                          "body": { "shipmentId": "{{steps.createShipment.body.shipmentId}}" }
+                        }
+                      },
+                      {
+                        "id": "postErp",
+                        "type": "rest",
+                        "connectionId": "comp-mock",
+                        "method": "GET",
+                        "path": "/mock/erp"
+                      }
+                    ]
+                  }
+                }
+                """);
+
+        JsonNode failed = post("/api/workflows/comp-chain/runs", "{ \"input\": { \"orderId\": \"1001\" } }");
+        assertEquals("failed", failed.path("status").asText());
+        assertEquals("postErp", failed.path("failedStepId").asText());
+        boolean compensated = false;
+        boolean cancelled = false;
+        for (JsonNode step : failed.path("steps")) {
+            if ("createShipment".equals(step.path("stepId").asText()) && "compensated".equals(step.path("status").asText())) {
+                compensated = true;
+            }
+            if ("createShipment.compensate".equals(step.path("stepId").asText())
+                    && step.path("output").path("body").path("cancelled").asBoolean()) {
+                cancelled = true;
+            }
+        }
+        assertTrue(compensated);
+        assertTrue(cancelled);
+    }
+
+    @Test
     void auditsStepInputAndOutputAndRedactsSecrets() throws Exception {
         post("/api/connections", """
                 {

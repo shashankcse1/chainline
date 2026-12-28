@@ -12,6 +12,9 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - [Step types](#step-types)
 - [Empty results](#empty-results)
 - [Array responses and forEach](#array-responses-and-foreach)
+- [Control flow](#control-flow)
+- [Data handling](#data-handling)
+- [Inbound triggers](#inbound-triggers)
 - [Conditions, retries, and circuit breaking](#conditions-retries-and-circuit-breaking)
 - [Pause and resume](#pause-and-resume)
 - [Audit and secret trimming](#audit-and-secret-trimming)
@@ -28,9 +31,13 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - Optional parameterized SQL `query` and `execute` operations
 - Saved bash or PowerShell scripts, with step arguments passed as JSON on stdin
 - Sequential chaining of any combination of those step types
+- Control flow: `if`/`else`, `switch`, `parallel` with join, sub-workflows, nested `forEach`, and compensation
 - Template mapping such as `{{input.orderId}}`, `{{steps.fetchOrder.body.customerId}}`, and `{{steps.search.body.0.id}}`
-- Array responses and `forEach` over arrays
+- Config-only `map` steps, richer `assert` rules, REST pagination, and poll-until
+- Array responses, nested `forEach`, and bulk database inserts
 - Optional `failOnEmpty` so HTTP 200 with an empty array can be tracked as a failed step
+- Webhook and schedule triggers
+- Connection secrets resolved from environment variables such as `${ORDERS_MYSQL_PASSWORD}`
 - Checkpoints after every successful step
 - Pause and resume from the request body
 - Resume of a paused or failed run that continues from the checkpoint and skips steps that already succeeded
@@ -77,7 +84,7 @@ A workflow definition looks like this:
 }
 ```
 
-Every step needs an `id`. Connector steps also need `type` and `connectionId`. A `forEach` step needs `forEach` and nested `steps`.
+Every step needs an `id`. Connector steps also need `type` and `connectionId`. Control-flow steps use `type` values such as `if`, `switch`, `parallel`, `workflow`, `map`, `paginate`, and `poll`. A `forEach` step needs `forEach` and nested `steps`.
 
 ## Chaining and templates
 
@@ -358,7 +365,7 @@ Test a saved AD connection with `POST /api/connections/corp-ad/test`. The test b
 
 ## Step types
 
-Common step fields: `id`, `type`, `connectionId`, `when`, `timeoutMs`, `failOnEmpty`, `continueOnError`, and `resilience`.
+Common step fields: `id`, `type`, `connectionId`, `when`, `timeoutMs`, `failOnEmpty`, `assert`, `compensate`, `continueOnError`, and `resilience`.
 
 ### REST
 
@@ -671,6 +678,218 @@ curl -s http://127.0.0.1:43147/api/workflows/array-notify/runs \
   -d '{ "action": "start", "input": { "q": "all" } }'
 ```
 
+## Control flow
+
+`when` still skips a single step. These step types choose a path, fan out, or reuse another workflow.
+
+### If / else
+
+```json
+{
+  "id": "upsert",
+  "type": "if",
+  "when": { "path": "steps.search.body.0.id", "truthy": true },
+  "then": [
+    { "id": "updatePerson", "type": "rest", "connectionId": "local-mock", "method": "POST", "path": "/mock/shipments", "body": { "orderId": "update" } }
+  ],
+  "else": [
+    { "id": "createPerson", "type": "rest", "connectionId": "local-mock", "method": "POST", "path": "/mock/shipments", "body": { "orderId": "create" } }
+  ]
+}
+```
+
+The step output stores `branch` as `then` or `else`, plus the branch step results. Later steps can read `{{steps.updatePerson.body}}` or `{{steps.upsert.steps.updatePerson.body}}`.
+
+### Switch
+
+```json
+{
+  "id": "route",
+  "type": "switch",
+  "on": "{{input.status}}",
+  "cases": [
+    { "equals": "open", "steps": [ { "id": "openPath", "type": "rest", "connectionId": "local-mock", "method": "GET", "path": "/mock/status", "query": { "value": "open" } } ] },
+    { "in": ["closed", "done"], "steps": [ { "id": "closedPath", "type": "rest", "connectionId": "local-mock", "method": "GET", "path": "/mock/status", "query": { "value": "closed" } } ] }
+  ],
+  "default": [
+    { "id": "defaultPath", "type": "rest", "connectionId": "local-mock", "method": "GET", "path": "/mock/status", "query": { "value": "other" } }
+  ]
+}
+```
+
+`on` can be a template or a context path such as `input.status`. A case matches `equals`, `in`, or `when`.
+
+### Parallel calls
+
+```json
+{
+  "id": "lookups",
+  "type": "parallel",
+  "steps": [
+    { "id": "fetchOrder", "type": "rest", "connectionId": "local-mock", "method": "GET", "path": "/mock/orders/{{input.orderId}}" },
+    { "id": "fetchCustomer", "type": "rest", "connectionId": "local-mock", "method": "GET", "path": "/mock/customers/c-9" }
+  ]
+}
+```
+
+Independent child steps run together. The next step waits for the join and can read `{{steps.lookups.fetchOrder.body.id}}` or `{{steps.fetchCustomer.body.email}}`.
+
+### Sub-workflows
+
+```json
+{
+  "id": "notify",
+  "type": "workflow",
+  "workflowId": "notify-person",
+  "input": { "personId": "{{person.id}}", "name": "{{person.name}}" }
+}
+```
+
+The child workflow runs inside the same run. Its step outputs are stored under `{{steps.notify.steps.childStepId}}`. A workflow cannot call itself.
+
+### Nested forEach
+
+A `forEach` step can contain another `forEach`. Inner templates still use `item`, `index`, or the `as` alias from that loop.
+
+### Compensation
+
+Add `compensate` on a step that has a side effect. If a later step fails, Chainline runs those undo steps in reverse order, then marks the original step `compensated`. Resume reruns compensated steps and the failed step.
+
+```json
+{
+  "id": "createShipment",
+  "type": "rest",
+  "connectionId": "local-mock",
+  "method": "POST",
+  "path": "/mock/shipments",
+  "body": { "orderId": "{{input.orderId}}" },
+  "compensate": {
+    "id": "cancelShipment",
+    "type": "rest",
+    "connectionId": "local-mock",
+    "method": "POST",
+    "path": "/mock/shipments/cancel",
+    "body": { "shipmentId": "{{steps.createShipment.body.shipmentId}}" }
+  }
+}
+```
+
+A workflow can also list `compensate` steps on the definition. Those run after the step-level undo path.
+
+## Data handling
+
+### Map step
+
+```json
+{
+  "id": "shape",
+  "type": "map",
+  "value": {
+    "orderId": "{{steps.fetchOrder.body.id}}",
+    "email": "{{steps.fetchCustomer.body.email}}"
+  }
+}
+```
+
+`value` is resolved from the run context and stored as the step output. No script is required.
+
+### Assertions
+
+`failOnEmpty` still covers empty arrays. `assert` covers other business failures:
+
+```json
+"assert": [
+  { "path": "body.status", "equals": "ready" },
+  { "path": "body.items", "equalsCount": 1 },
+  { "path": "body.id", "exists": true }
+]
+```
+
+Supported checks: `equals`, `notEquals`, `exists`, `truthy`, `minCount`, and `equalsCount`.
+
+### Pagination
+
+```json
+{
+  "id": "allRows",
+  "type": "paginate",
+  "connectionId": "local-mock",
+  "method": "GET",
+  "path": "/mock/pages",
+  "query": { "cursor": "{{page.cursor}}" },
+  "items": "body.items",
+  "next": "body.next",
+  "maxPages": 5
+}
+```
+
+The engine repeats the call, appends `items`, and stops when `next` is empty. `{{page.cursor}}`, `{{page.index}}`, and `{{page.offset}}` are available on each page. The step output is `{ "pages", "count", "items" }`.
+
+### Poll until
+
+```json
+{
+  "id": "waitJob",
+  "type": "poll",
+  "connectionId": "local-mock",
+  "method": "GET",
+  "path": "/mock/jobs/{{input.jobId}}",
+  "until": { "path": "body.status", "equals": "complete" },
+  "intervalMs": 500,
+  "maxAttempts": 10
+}
+```
+
+Retries still repeat a failed call. `poll` repeats a successful call until `until` matches.
+
+### Bulk database writes
+
+Table `insert` accepts one `values` object or an array of row objects:
+
+```json
+"table": {
+  "action": "insert",
+  "name": "order_items",
+  "values": [
+    { "order_id": "1001", "sku": "SKU-22" },
+    { "order_id": "1001", "sku": "SKU-23" }
+  ]
+}
+```
+
+## Inbound triggers
+
+Runs still start from `POST /api/workflows/{id}/runs`. A webhook can start the same workflow:
+
+```bash
+curl -s http://127.0.0.1:43147/api/hooks/fulfill-order \
+  -H 'Content-Type: application/json' \
+  -d '{ "orderId": "1001" }'
+```
+
+If the body contains `input`, that object is the run input. Otherwise the whole body is the input.
+
+A workflow can also start on an interval:
+
+```json
+"trigger": {
+  "schedule": {
+    "everyMs": 60000,
+    "input": { "source": "schedule" }
+  }
+}
+```
+
+`everyMs` must be at least 1000. Disable a scheduled workflow with `"enabled": false`.
+
+Connection passwords and tokens can stay out of the config file:
+
+```json
+"password": "${ORDERS_MYSQL_PASSWORD}"
+```
+
+`${NAME}` is replaced from the process environment when the connection is used or tested. Reads and audits still trim the stored placeholder or secret.
+
 ## Conditions, retries, and circuit breaking
 
 Skip a step when `when` is false:
@@ -815,6 +1034,12 @@ The engine still keeps the full checkpoint internally so pause and resume can co
 | `resume-gate` | Failure checkpoint and body resume | Built-in mocks |
 | `empty-search` | HTTP 200 with `[]` treated as failure | Built-in mocks |
 | `array-notify` | Array mapping and `forEach` | Built-in mocks |
+| `branch-and-switch` | `if`/`else` and `switch` | Built-in mocks |
+| `parallel-lookups` | Parallel REST lookups, join, and `map` | Built-in mocks |
+| `page-and-poll` | Pagination and poll-until | Built-in mocks |
+| `nested-notify` | Nested `forEach` and a sub-workflow | Built-in mocks |
+| `compensate-shipment` | Undo a shipment after a later ERP failure | Built-in mocks |
+| `notify-person` | Reusable child workflow | Built-in mocks |
 | `ad-user-lookup` | AD search, then REST | Real `corp-ad` host and password |
 | `mysql-table-lookup` | MySQL table select | Real `orders-mysql` password |
 | `sqlserver-procedure` | SQL Server stored procedure | Real `erp-sqlserver` password |
@@ -828,6 +1053,11 @@ Built-in mock endpoints:
 | GET | `/mock/customers/{id}` | Sample customer object |
 | GET | `/mock/search?q=` | Array search. `missing` returns `[]`. `all` returns two people. |
 | GET | `/mock/collections?count=` | Object with an `items` array |
+| GET | `/mock/pages?cursor=` | Three pages of items with a `next` cursor |
+| GET | `/mock/jobs/{id}` | Returns `pending`, then `complete` |
+| GET | `/mock/status?value=` | Echoes a status value |
+| GET | `/mock/erp` | Always fails, used by the compensation sample |
+| POST | `/mock/shipments/cancel` | Cancels a shipment |
 | POST | `/mock/shipments` | Creates a shipment from the request body |
 | GET | `/mock/unstable` | Fails twice, then succeeds |
 | GET | `/mock/slow` | Waits about 1.2 seconds |
@@ -850,6 +1080,7 @@ The sample MySQL, SQL Server, Snowflake, and Active Directory connections are te
 | GET/POST | `/api/workflows` | List or create workflows |
 | GET/PUT/DELETE | `/api/workflows/{id}` | Read, update, or delete a workflow |
 | POST | `/api/workflows/{id}/runs` | Start, pause, or resume a run from the body |
+| POST | `/api/hooks/{workflowId}` | Start a run from a webhook body |
 | GET | `/api/runs` | Recent runs |
 | GET | `/api/runs/{id}` | Run state, checkpoints, and step output |
 | POST | `/api/runs` | Pause or resume a run from the body |

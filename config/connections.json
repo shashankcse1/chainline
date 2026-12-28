@@ -30,7 +30,7 @@
       "port": 3306,
       "database": "orders",
       "username": "orders_app",
-      "password": "",
+      "password": "${ORDERS_MYSQL_PASSWORD}",
       "ssl": false,
       "timeoutMs": 10000
     }
