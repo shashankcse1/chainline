@@ -53,7 +53,7 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - Input validation before a run starts, a whole-run timeout, and loop guards on `while` and nested workflows
 - Array responses and nested `forEach` over arrays
 - Optional `failOnEmpty` so HTTP 200 with an empty array can be tracked as a failed step
-- Webhook and schedule triggers, with optional webhook shared-secret or HMAC authentication
+- Webhook triggers, with optional shared-secret or HMAC authentication
 - Cancel a running or paused run
 - A wait-step timeout
 - Optional caller response: HTTP 200 with `success`, `failure`, a static value, or an `if`/`else` or `switch` body
@@ -114,7 +114,6 @@ Useful service settings in `application.yml`:
 | `chainline.max-steps` | `50` | Maximum declared steps, including nested branch, loop, and parallel steps |
 | `chainline.default-max-attempts` | `3` | Default retry count |
 | `chainline.default-backoff-ms` | `400` | Default retry backoff |
-| `chainline.scheduler-enabled` | `true` | Turns schedule triggers on or off |
 | `chainline.thread-pool-size` | `32` | Maximum connector calls that can run at the same time |
 | `chainline.api-auth-enabled` | `true` | Requires an API key on management and run endpoints |
 | `chainline.api-key` | empty | API key. If empty, Chainline writes one to `./data/api-key`. `CHAINLINE_API_KEY` overrides it |
@@ -1869,34 +1868,6 @@ If the body contains `input`, that object is the run input. Otherwise the whole 
 }
 ```
 
-A workflow can also start on an interval:
-
-```json
-{
-  "id": "nightly-export",
-  "name": "Nightly export",
-  "definition": {
-    "trigger": {
-      "schedule": {
-        "everyMs": 60000,
-        "input": { "source": "schedule" }
-      }
-    },
-    "steps": [
-      {
-        "id": "fetchOrder",
-        "type": "rest",
-        "connectionId": "local-mock",
-        "method": "GET",
-        "path": "/mock/orders/1001"
-      }
-    ]
-  }
-}
-```
-
-`everyMs` must be at least 1000. The scheduler checks about every 5 seconds and starts a due workflow asynchronously. The first check after startup can start the workflow immediately. Disable a scheduled workflow with `"enabled": false`, or turn the scheduler off with `chainline.scheduler-enabled: false`.
-
 ## Caller response
 
 By default, start and resume return the full run view: run id, status, checkpoints, and step output. Add `response` on the workflow when the caller should get HTTP 200 and a short body instead.
@@ -2134,7 +2105,7 @@ Security-related values are trimmed before they are stored in the audit log, wri
 
 The engine still keeps the full checkpoint internally so pause and resume can continue the same run.
 
-Audit events record the actor: `api` for a keyed management call, `webhook` for a hook, `scheduler` for a schedule or wait timeout, and `local` when API authentication is turned off.
+Audit events record the actor: `api` for a keyed management call, `webhook` for a hook, `system` for a wait timeout, and `local` when API authentication is turned off.
 
 ## Security
 

@@ -34,7 +34,6 @@ chainline:
   default-backoff-multiplier: 2.0
   circuit-failure-threshold: 5
   circuit-reset-ms: 30000
-  scheduler-enabled: true
   thread-pool-size: 32
   api-auth-enabled: true
   api-key: ${CHAINLINE_API_KEY:}

@@ -140,6 +140,7 @@ public class SchemaService {
     private ObjectNode runControl() {
         ObjectNode control = mapper.createObjectNode();
         control.put("start", "POST /api/workflows/{id}/runs { action, input, idempotencyKey, async, dryRun }");
+        control.put("webhook", "POST /api/hooks/{workflowId}");
         control.put("validate", "POST /api/workflows/validate or POST /api/workflows/{id}/validate");
         control.put("dryRun", "POST /api/workflows/{id}/dry-run");
         control.put("list", "GET /api/runs?workflowId=&status=");

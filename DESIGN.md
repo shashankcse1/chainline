@@ -16,7 +16,6 @@ The service also owns run control: start, pause, resume, cancel, and callback. I
 flowchart LR
   Operator[Operator or client] -->|API key| API[Chainline HTTP API]
   External[External system] -->|optional webhook secret or HMAC| Hook[POST /api/hooks]
-  Scheduler[Schedule clock] --> Engine[Chain engine]
   API --> Catalog[Catalog]
   API --> Engine
   Hook --> Engine
@@ -31,7 +30,6 @@ flowchart LR
 | --- | --- | --- |
 | Operator or client | `/api/**` with `Authorization: Bearer` or `X-Chainline-Key` | Save catalog objects, start and control runs, read runs and audit |
 | External system | `POST /api/hooks/{workflowId}` | Start a run. Uses the workflow webhook secret or HMAC when configured |
-| Schedule clock | In-process, every 5 seconds | Start enabled workflows whose `trigger.schedule.everyMs` is at least 1000 |
 | Wait timer | In-process, every 250 ms | Fail a paused wait whose deadline has passed |
 
 `/health` and `/mock/**` stay open. Mock endpoints are local fixtures for the sample workflows.
@@ -98,7 +96,7 @@ A workflow definition has:
 - `resilience`: default retries, backoff, and multiplier
 - `timeoutMs`: optional whole-run deadline from `startedAt`
 - `mode`: `serial` (default) or `parallel`
-- `trigger.webhook` and `trigger.schedule`
+- `trigger.webhook`
 - `response`: optional caller body and HTTP status
 - `compensate`: optional steps run after a failure
 
@@ -198,7 +196,7 @@ Pause sets `pauseRequested`. If the run is not currently executing, the status b
 
 Cancel is allowed from `running` or `paused`. A paused or idle run becomes `cancelled` at once. A running step finishes its current call, then the engine stops before the next step. Cancel does not run compensation.
 
-A `wait` step stores an optional deadline, marks the step running, and pauses the run. A callback is accepted only while the run is paused. The payload is stored under `callbacks.<stepId>`, then the run resumes. The wait step then succeeds with that callback payload. If the deadline has passed, the wait fails with `Wait timed out`. The wait-timeout scheduler checks paused runs every 250 ms.
+A `wait` step stores an optional deadline, marks the step running, and pauses the run. A callback is accepted only while the run is paused. The payload is stored under `callbacks.<stepId>`, then the run resumes. The wait step then succeeds with that callback payload. If the deadline has passed, the wait fails with `Wait timed out`. The wait timer checks paused runs every 250 ms.
 
 ## 7. Step flow
 
@@ -348,7 +346,7 @@ flowchart LR
 | `api` | Management or run call with a valid API key |
 | `local` | Management call while API authentication is disabled |
 | `webhook` | Hook call |
-| `scheduler` | Schedule start or wait-timeout check |
+| `system` | Wait-timeout check |
 | `anonymous` | Failed API key check |
 | `system` | Any other internal record |
 
@@ -388,11 +386,10 @@ A caller who holds the API key can still save and run scripts and parameterized 
 
 These are current design limits of the single process:
 
-- Circuit-breaker state and the schedule clock live in memory.
+- Circuit-breaker state lives in memory.
 - A run left `running` by a process stop is not automatically recovered on the next start.
 - Resume uses the latest saved workflow definition.
 - Retries apply to every failure. There is no `retryOn` list and no `Retry-After` handling.
-- Schedule triggers use a fixed interval. There is no cron expression or time zone.
 - There is no failure webhook.
 - Templates are path lookup only.
 - Input validation checks required fields and simple types.
@@ -426,7 +423,7 @@ Level 1 shows the processes and stores inside Chainline.
 flowchart TB
   Operator[Operator or client]
   HookCaller[Webhook caller]
-  Clock[Schedule and wait timers]
+  Clock[Wait timer]
   Env[Environment]
   Targets[External systems]
 
@@ -453,7 +450,7 @@ flowchart TB
   P2 -->|connection, script, workflow| D1
   D1 -->|redacted catalog| P2
   P2 -->|catalog response| Operator
-  Clock -->|due schedule or expired wait| P3
+  Clock -->|expired wait| P3
   P3 -->|run record and context| D2
   D1 -->|workflow definition| P3
   P3 -->|run to execute| P4

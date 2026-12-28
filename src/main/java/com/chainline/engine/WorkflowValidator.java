@@ -64,6 +64,9 @@ public class WorkflowValidator {
         if (declared > properties.getMaxSteps()) {
             add(errors, null, "steps", "Workflow exceeds max steps");
         }
+        if (definition.path("trigger").has("schedule")) {
+            add(errors, null, "trigger.schedule", "Remove trigger.schedule. A run starts from the API or a webhook");
+        }
         Set<String> ids = new HashSet<>();
         collectIds(steps, ids);
         collectIds(definition.path("compensate"), ids);

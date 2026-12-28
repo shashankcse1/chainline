@@ -62,6 +62,25 @@ class AgentFriendlyTest {
         assertEquals("fetch", invalidBody.path("details").path("errors").get(0).path("stepId").asText());
         assertEquals("connectionId", invalidBody.path("details").path("errors").get(0).path("field").asText());
 
+        JsonNode scheduled = post("/api/workflows/validate", """
+                {
+                  "definition": {
+                    "trigger": { "schedule": { "everyMs": 60000 } },
+                    "steps": [
+                      {
+                        "id": "fetch",
+                        "type": "rest",
+                        "connectionId": "agent-mock",
+                        "path": "/mock/orders/1"
+                      }
+                    ]
+                  }
+                }
+                """);
+        assertFalse(scheduled.path("valid").asBoolean(true));
+        assertEquals("trigger.schedule", scheduled.path("errors").get(0).path("field").asText());
+        assertTrue(scheduled.path("errors").get(0).path("message").asText().contains("trigger.schedule"));
+
         JsonNode checked = post("/api/workflows/validate", """
                 {
                   "definition": {
