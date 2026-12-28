@@ -145,6 +145,42 @@
     }
   },
   {
+    "id": "ad-user-lookup",
+    "name": "Active Directory user lookup",
+    "description": "Searches Active Directory over JNDI, then uses the returned mail attribute in a later REST call.",
+    "definition": {
+      "steps": [
+        {
+          "id": "findUser",
+          "type": "ad",
+          "connectionId": "corp-ad",
+          "operation": "search",
+          "baseDn": "OU=Users,DC=examplecorp,DC=com",
+          "scope": "subtree",
+          "filter": {
+            "and": [
+              { "attribute": "objectClass", "equals": "user" },
+              { "attribute": "sAMAccountName", "equals": "{{input.username}}" }
+            ]
+          },
+          "attributes": ["sAMAccountName", "mail", "displayName", "memberOf"],
+          "sizeLimit": 5
+        },
+        {
+          "id": "notify",
+          "type": "rest",
+          "connectionId": "local-mock",
+          "method": "POST",
+          "path": "/mock/shipments",
+          "body": {
+            "orderId": "{{input.username}}",
+            "customerEmail": "{{steps.findUser.first.attributes.mail}}"
+          }
+        }
+      ]
+    }
+  },
+  {
     "id": "snowflake-table-and-procedure",
     "name": "Snowflake table and procedure",
     "description": "Reads a Snowflake table, then calls a stored procedure with the first row.",

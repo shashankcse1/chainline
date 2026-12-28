@@ -4,6 +4,7 @@ import com.chainline.api.ApiException;
 import com.chainline.audit.AuditService;
 import com.chainline.config.ChainlineProperties;
 import com.chainline.connector.JdbcConnector;
+import com.chainline.connector.JndiConnector;
 import com.chainline.connector.RestConnector;
 import com.chainline.connector.ScriptConnector;
 import com.chainline.connector.StepResult;
@@ -31,6 +32,7 @@ import org.springframework.stereotype.Service;
 @Service
 public class ChainEngine {
     private static final Set<String> DB_KINDS = Set.of("mysql", "sqlserver", "snowflake", "database");
+    private static final Set<String> JNDI_KINDS = Set.of("ad", "jndi", "ldap");
     private final CatalogService catalog;
     private final RunRepository runs;
     private final RunStepRepository runSteps;
@@ -38,6 +40,7 @@ public class ChainEngine {
     private final TemplateResolver templates;
     private final RestConnector restConnector;
     private final JdbcConnector jdbcConnector;
+    private final JndiConnector jndiConnector;
     private final ScriptConnector scriptConnector;
     private final CircuitBreaker circuitBreaker;
     private final AuditService audit;
@@ -54,6 +57,7 @@ public class ChainEngine {
             TemplateResolver templates,
             RestConnector restConnector,
             JdbcConnector jdbcConnector,
+            JndiConnector jndiConnector,
             ScriptConnector scriptConnector,
             CircuitBreaker circuitBreaker,
             AuditService audit,
@@ -66,6 +70,7 @@ public class ChainEngine {
         this.templates = templates;
         this.restConnector = restConnector;
         this.jdbcConnector = jdbcConnector;
+        this.jndiConnector = jndiConnector;
         this.scriptConnector = scriptConnector;
         this.circuitBreaker = circuitBreaker;
         this.audit = audit;
@@ -350,6 +355,12 @@ public class ChainEngine {
                 return StepResult.fail("Step type " + type + " does not match connection kind " + connection.getKind(), null);
             }
             return jdbcConnector.execute(connection.getKind(), config, step);
+        }
+        if (JNDI_KINDS.contains(type) || "ad".equals(connection.getKind())) {
+            if (!"ad".equals(connection.getKind())) {
+                return StepResult.fail("JNDI step requires an ad connection", null);
+            }
+            return jndiConnector.execute(config, step);
         }
         if ("script".equals(type) || "script".equals(connection.getKind())) {
             String scriptId = step.path("scriptId").asText(config.path("scriptId").asText(null));

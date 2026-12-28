@@ -22,7 +22,10 @@ public class SecretRedactor {
             "setcookie",
             "accesstoken",
             "refreshtoken",
-            "idtoken");
+            "idtoken",
+            "credentials",
+            "userpassword",
+            "unicodepwd");
     private static final Set<String> SENSITIVE_HEADERS = Set.of(
             "authorization",
             "proxyauthorization",

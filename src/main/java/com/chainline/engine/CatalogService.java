@@ -3,6 +3,7 @@ package com.chainline.engine;
 import com.chainline.api.ApiException;
 import com.chainline.audit.AuditService;
 import com.chainline.connector.JdbcConnector;
+import com.chainline.connector.JndiConnector;
 import com.chainline.connector.RestConnector;
 import com.chainline.connector.StepResult;
 import com.chainline.domain.Ids;
@@ -27,7 +28,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class CatalogService {
-    private static final Set<String> KINDS = Set.of("rest", "mysql", "sqlserver", "snowflake", "script");
+    private static final Set<String> KINDS = Set.of("rest", "mysql", "sqlserver", "snowflake", "script", "ad", "jndi", "ldap");
     private final ConnectionRepository connections;
     private final ScriptRepository scripts;
     private final WorkflowRepository workflows;
@@ -36,6 +37,7 @@ public class CatalogService {
     private final AuditService audit;
     private final RestConnector restConnector;
     private final JdbcConnector jdbcConnector;
+    private final JndiConnector jndiConnector;
 
     public CatalogService(
             ConnectionRepository connections,
@@ -45,7 +47,8 @@ public class CatalogService {
             SecretRedactor redactor,
             AuditService audit,
             RestConnector restConnector,
-            JdbcConnector jdbcConnector) {
+            JdbcConnector jdbcConnector,
+            JndiConnector jndiConnector) {
         this.connections = connections;
         this.scripts = scripts;
         this.workflows = workflows;
@@ -54,6 +57,7 @@ public class CatalogService {
         this.audit = audit;
         this.restConnector = restConnector;
         this.jdbcConnector = jdbcConnector;
+        this.jndiConnector = jndiConnector;
     }
 
     public List<ObjectNode> listConnections() {
@@ -74,9 +78,9 @@ public class CatalogService {
         if (id == null || id.isBlank()) {
             id = Ids.next("con");
         }
-        String kind = body.path("kind").asText("").toLowerCase(Locale.ROOT);
+        String kind = normalizeKind(body.path("kind").asText(""));
         if (!KINDS.contains(kind)) {
-            throw new ApiException(400, "kind must be rest, mysql, sqlserver, snowflake, or script");
+            throw new ApiException(400, "kind must be rest, mysql, sqlserver, snowflake, script, or ad");
         }
         ConnectionEntity entity = connections.findById(id).orElse(null);
         if (create && entity != null) {
@@ -115,6 +119,7 @@ public class CatalogService {
         StepResult result = switch (entity.getKind()) {
             case "rest" -> restConnector.test(config);
             case "mysql", "sqlserver", "snowflake" -> jdbcConnector.test(entity.getKind(), config);
+            case "ad" -> jndiConnector.test(config);
             case "script" -> StepResult.ok(jsons.toNode(Map.of("ok", true, "runtime", config.path("runtime").asText("bash"))));
             default -> StepResult.fail("Unsupported connection kind", null);
         };
@@ -275,6 +280,14 @@ public class CatalogService {
                 || normalized.equals("value")
                 || normalized.equals("privatekey");
         return secret && (value == null || value.isNull() || (value.isTextual() && value.asText().isBlank()));
+    }
+
+    private String normalizeKind(String kind) {
+        String value = kind == null ? "" : kind.toLowerCase(Locale.ROOT);
+        return switch (value) {
+            case "jndi", "ldap", "activedirectory", "active-directory" -> "ad";
+            default -> value;
+        };
     }
 
     public List<String> connectionIds() {

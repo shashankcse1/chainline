@@ -1,12 +1,13 @@
 # Chainline
 
-Chainline is a Java microservice that runs configuration-defined integration chains. A workflow can mix REST calls, MySQL, SQL Server, Snowflake, and bash or PowerShell scripts. Each step can read the run input or any earlier step output. No application code is required to add a new chain: connections, scripts, and workflows are JSON or YAML.
+Chainline is a Java microservice that runs configuration-defined integration chains. A workflow can mix REST calls, MySQL, SQL Server, Snowflake, Active Directory JNDI calls, and bash or PowerShell scripts. Each step can read the run input or any earlier step output. No application code is required to add a new chain: connections, scripts, and workflows are JSON or YAML.
 
 ## What it does
 
 - REST connections with GET, POST, PUT, PATCH, DELETE, HEAD, and OPTIONS
 - REST auth: none, basic, bearer, API key in a header or query string, custom headers, and OAuth2 client credentials
 - Database connections for MySQL, SQL Server, and Snowflake
+- Active Directory connections over JNDI/LDAP, including search, lookup, authenticate, add, modify, delete, and compare
 - Database steps for table select/insert/update/delete and stored procedure calls
 - Optional parameterized SQL `query` and `execute` operations
 - Saved bash or PowerShell scripts, with step arguments passed as JSON on stdin
@@ -52,7 +53,7 @@ curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
 
 That `input` object is available to every step as `{{input.orderId}}`.
 
-You can mix any order: REST → MySQL → script → Snowflake → REST. A later step can reference an earlier step id.
+You can mix any order: REST → Active Directory → MySQL → script → Snowflake → REST. A later step can reference an earlier step id.
 
 ### Call 1 and call 2 inputs
 
@@ -224,6 +225,27 @@ curl -s http://127.0.0.1:43147/api/connections -H 'Content-Type: application/jso
 
 Database connections do not use those REST auth types. They use username and password. Snowflake can also use account, warehouse, role, and private key. Create a MySQL, SQL Server, or Snowflake connection with `"kind": "mysql"`, `"sqlserver"`, or `"snowflake"`.
 
+Active Directory uses JNDI bind credentials on the connection. `"kind": "ad"`, `"jndi"`, or `"ldap"` all create an AD connection.
+
+```json
+{
+  "id": "corp-ad",
+  "name": "Corporate Active Directory",
+  "kind": "ad",
+  "config": {
+    "providerUrl": "ldaps://ad.examplecorp.com:636",
+    "baseDn": "DC=examplecorp,DC=com",
+    "bindDn": "CN=chainline,OU=Service Accounts,DC=examplecorp,DC=com",
+    "password": "replace-me",
+    "authentication": "simple",
+    "referral": "follow",
+    "timeoutMs": 10000
+  }
+}
+```
+
+If `providerUrl` is omitted, the connector builds `ldap://host:port` or `ldaps://host:port` from `host`, `port`, and `ssl`.
+
 ### Other step inputs
 
 REST step fields: `method`, `path`, `query`, `headers`, `body`, `contentType`, `timeoutMs`.
@@ -267,6 +289,45 @@ Stored procedure step: `operation: "procedure"` with `name`, optional `schema`, 
 ```
 
 Snowflake uses the same table and procedure shapes with `"type": "snowflake"`.
+
+Active Directory JNDI step: `"type": "ad"` with `operation` `search`, `lookup`, `authenticate`, `add`, `modify`, `delete`, or `compare`.
+
+Search a user and use the result in the next call:
+
+```json
+{
+  "id": "findUser",
+  "type": "ad",
+  "connectionId": "corp-ad",
+  "operation": "search",
+  "baseDn": "OU=Users,DC=examplecorp,DC=com",
+  "scope": "subtree",
+  "filter": {
+    "and": [
+      { "attribute": "objectClass", "equals": "user" },
+      { "attribute": "sAMAccountName", "equals": "{{input.username}}" }
+    ]
+  },
+  "attributes": ["sAMAccountName", "mail", "displayName", "memberOf"]
+}
+```
+
+A search stores `entries`, `count`, and `first`. The next step can read `{{steps.findUser.first.attributes.mail}}` or `{{steps.findUser.entries.0.dn}}`. Structured filters escape values such as `*`, `(`, and `)`.
+
+Authenticate a user:
+
+```json
+{
+  "id": "checkPassword",
+  "type": "ad",
+  "connectionId": "corp-ad",
+  "operation": "authenticate",
+  "principal": "{{input.username}}",
+  "credentials": "{{input.password}}"
+}
+```
+
+Lookup, add, modify, delete, and compare use `dn`. Modify takes a `modifications` array with `operation` `add`, `replace`, or `remove`.
 
 Script step: `scriptId` and `args`. The script receives JSON on stdin:
 
@@ -376,11 +437,11 @@ The trail includes:
 - `run.pause`, `run.paused`, `run.resume`, `run.succeed`, and `run.fail`
 - connection, script, and workflow create, update, delete, and test events
 
-Security-related values are trimmed before they are stored in the audit log, written to the application log, or returned by the run and audit APIs. That includes passwords, tokens, client secrets, private keys, API keys, cookies, and `Authorization` headers. A trimmed field is returned as an empty string with a matching `*Set: true` flag. Business fields such as `orderId` stay visible.
+Security-related values are trimmed before they are stored in the audit log, written to the application log, or returned by the run and audit APIs. That includes passwords, JNDI `credentials`, tokens, client secrets, private keys, API keys, cookies, and `Authorization` headers. A trimmed field is returned as an empty string with a matching `*Set: true` flag. Business fields such as `orderId` stay visible.
 
 The engine still keeps the full checkpoint internally so pause and resume can continue the same run.
 
-The sample MySQL, SQL Server, and Snowflake connections are templates. Set real hosts and passwords before running those workflows. The fulfillment, retry, and resume samples use the built-in mock REST endpoints and a local bash script.
+The sample MySQL, SQL Server, Snowflake, and Active Directory connections are templates. Set real hosts and passwords before running those workflows. The fulfillment, retry, and resume samples use the built-in mock REST endpoints and a local bash script.
 
 ## API
 

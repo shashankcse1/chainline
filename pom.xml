@@ -15,7 +15,7 @@
   <artifactId>chainline</artifactId>
   <version>0.1.0</version>
   <name>chainline</name>
-  <description>Configuration-driven integration microservice for REST, MySQL, SQL Server, and script chains.</description>
+  <description>Configuration-driven integration microservice for REST, databases, Active Directory JNDI, and script chains.</description>
 
   <properties>
     <java.version>21</java.version>
@@ -61,6 +61,12 @@
     <dependency>
       <groupId>org.springframework.boot</groupId>
       <artifactId>spring-boot-starter-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>com.unboundid</groupId>
+      <artifactId>unboundid-ldapsdk</artifactId>
+      <version>7.0.2</version>
       <scope>test</scope>
     </dependency>
   </dependencies>

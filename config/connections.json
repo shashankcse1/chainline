@@ -50,6 +50,22 @@
     }
   },
   {
+    "id": "corp-ad",
+    "name": "Corporate Active Directory",
+    "kind": "ad",
+    "config": {
+      "host": "ad.examplecorp.com",
+      "port": 636,
+      "ssl": true,
+      "baseDn": "DC=examplecorp,DC=com",
+      "bindDn": "CN=chainline,OU=Service Accounts,DC=examplecorp,DC=com",
+      "password": "",
+      "authentication": "simple",
+      "referral": "follow",
+      "timeoutMs": 10000
+    }
+  },
+  {
     "id": "warehouse-snowflake",
     "name": "Warehouse Snowflake",
     "kind": "snowflake",
