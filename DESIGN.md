@@ -399,7 +399,109 @@ These are current design limits of the single process:
 - SFTP sessions are opened per call.
 - Object storage is an HTTP call to `baseUrl`, not a native S3 or Blob SDK.
 
-## 14. API map
+## 14. Dataflow
+
+Level 0 shows data crossing the service boundary. External entities are the operator, the webhook caller, the environment, and the systems a step calls.
+
+```mermaid
+flowchart LR
+  Operator[Operator or client]
+  HookCaller[Webhook caller]
+  Env[Environment]
+  Targets[External systems]
+  Chainline((Chainline))
+
+  Operator -->|API key, catalog JSON, run control| Chainline
+  Chainline -->|redacted catalog, run view, audit| Operator
+  HookCaller -->|hook body, optional secret or HMAC| Chainline
+  Chainline -->|caller response| HookCaller
+  Env -->|secret values for ENV placeholders| Chainline
+  Chainline -->|connector request| Targets
+  Targets -->|connector response| Chainline
+```
+
+Level 1 shows the processes and stores inside Chainline.
+
+```mermaid
+flowchart TB
+  Operator[Operator or client]
+  HookCaller[Webhook caller]
+  Clock[Schedule and wait timers]
+  Env[Environment]
+  Targets[External systems]
+
+  P1((1 Accept request))
+  P2((2 Manage catalog))
+  P3((3 Control run))
+  P4((4 Execute steps))
+  P5((5 Call connector))
+  P6((6 Record audit))
+
+  D1[(D1 Catalog)]
+  D2[(D2 Runs and checkpoints)]
+  D3[(D3 Audit log)]
+  D4[(D4 API key)]
+  D5[(D5 Config files)]
+
+  Operator -->|API key and request| P1
+  HookCaller -->|hook body| P1
+  D4 -->|stored key| P1
+  P1 -->|catalog write or read| P2
+  P1 -->|start, pause, resume, cancel, callback| P3
+  P1 -->|audit query| D3
+  D5 -->|missing catalog ids| P2
+  P2 -->|connection, script, workflow| D1
+  D1 -->|redacted catalog| P2
+  P2 -->|catalog response| Operator
+  Clock -->|due schedule or expired wait| P3
+  P3 -->|run record and context| D2
+  D1 -->|workflow definition| P3
+  P3 -->|run to execute| P4
+  D2 -->|checkpoint and context| P4
+  P4 -->|resolved step| P5
+  D1 -->|connection and script| P5
+  Env -->|resolved secrets| P5
+  P5 -->|request| Targets
+  Targets -->|response| P5
+  P5 -->|step result| P4
+  P4 -->|step output and status| D2
+  P3 -->|run view or mapped response| Operator
+  P3 -->|caller response| HookCaller
+  P1 --> P6
+  P2 --> P6
+  P3 --> P6
+  P4 --> P6
+  P5 --> P6
+  P6 -->|redacted event| D3
+```
+
+Run data moves in this order:
+
+```mermaid
+flowchart LR
+  Input[Run input] --> Context[Run context]
+  Context --> Resolve[Template resolve]
+  Catalog[(Connection and script)] --> Resolve
+  Env[Environment secrets] --> Resolve
+  Resolve --> Call[Connector call]
+  Call --> Output[Step output]
+  Output --> Context
+  Output --> Checkpoint[(Run step checkpoint)]
+  Context --> Response[Run view or caller response]
+  Checkpoint --> Resume[Resume skips succeeded steps]
+```
+
+| Store | Data written | Data read |
+| --- | --- | --- |
+| D1 Catalog | Connections, scripts, workflows | Engine loads definition, connection config, and script source |
+| D2 Runs and checkpoints | Run status, context, step input and output | Resume, run reads, wait timeout |
+| D3 Audit log | Redacted catalog, run, step, and auth events | Audit API |
+| D4 API key | Generated key when none is configured | Request authentication |
+| D5 Config files | Sample catalog on disk | Startup insert of ids that are not already stored |
+
+The engine keeps the full checkpoint, including secrets, in D2. Reads returned to a caller pass through redaction first.
+
+## 15. API map
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
