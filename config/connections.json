@@ -79,5 +79,24 @@
       "password": "",
       "timeoutMs": 15000
     }
+  },
+  {
+    "id": "local-files",
+    "name": "Local file root",
+    "kind": "file",
+    "config": {
+      "root": "./data/files"
+    }
+  },
+  {
+    "id": "local-h2",
+    "name": "Local H2 orders",
+    "kind": "h2",
+    "config": {
+      "jdbcUrl": "jdbc:h2:file:./data/local-orders;MODE=MySQL;DB_CLOSE_DELAY=-1",
+      "username": "sa",
+      "password": "",
+      "timeoutMs": 10000
+    }
   }
 ]

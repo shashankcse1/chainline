@@ -966,6 +966,259 @@ class ChainEngineTest {
     }
 
     @Test
+    void supportsControlDataConnectorsAndRuntimeGuards() throws Exception {
+        post("/api/connections", """
+                {
+                  "id": "extra-mock",
+                  "name": "Extra mock",
+                  "kind": "rest",
+                  "config": { "baseUrl": "http://127.0.0.1:%d", "auth": { "type": "none" } }
+                }
+                """.formatted(port));
+        post("/api/connections", """
+                {
+                  "id": "extra-files",
+                  "name": "Extra files",
+                  "kind": "file",
+                  "config": { "root": "./data/test-files" }
+                }
+                """);
+        post("/api/connections", """
+                {
+                  "id": "extra-h2",
+                  "name": "Extra H2",
+                  "kind": "h2",
+                  "config": { "jdbcUrl": "jdbc:h2:mem:extraops;MODE=MySQL;DB_CLOSE_DELAY=-1", "username": "sa", "password": "" }
+                }
+                """);
+        post("/api/workflows", """
+                {
+                  "id": "extra-chain",
+                  "name": "Extra chain",
+                  "definition": {
+                    "timeoutMs": 15000,
+                    "input": { "required": ["orderId"], "properties": { "orderId": { "type": "string" } } },
+                    "resilience": { "maxAttempts": 1 },
+                    "steps": [
+                      { "id": "pauseBriefly", "type": "delay", "delayMs": 20 },
+                      {
+                        "id": "guarded",
+                        "type": "try",
+                        "try": [
+                          {
+                            "id": "boom",
+                            "type": "rest",
+                            "connectionId": "extra-mock",
+                            "method": "GET",
+                            "path": "/mock/erp"
+                          }
+                        ],
+                        "catch": [
+                          {
+                            "id": "recover",
+                            "type": "rest",
+                            "connectionId": "extra-mock",
+                            "method": "GET",
+                            "path": "/mock/status",
+                            "query": { "value": "recovered" }
+                          }
+                        ],
+                        "finally": [
+                          { "id": "after", "type": "map", "value": { "done": true } }
+                        ]
+                      },
+                      {
+                        "id": "picked",
+                        "type": "filter",
+                        "items": "{{input.rows}}",
+                        "where": { "path": "status", "equals": "open" }
+                      },
+                      { "id": "flat", "type": "flatten", "items": "{{input.nested}}" },
+                      { "id": "grouped", "type": "groupBy", "items": "{{steps.picked}}", "by": "region" },
+                      { "id": "total", "type": "aggregate", "items": "{{input.rows}}", "op": "sum", "path": "amount" },
+                      { "id": "batches", "type": "chunk", "items": "{{input.rows}}", "size": 2 },
+                      {
+                        "id": "untilDone",
+                        "type": "while",
+                        "while": { "path": "steps.tick.body.status", "notEquals": "complete" },
+                        "maxIterations": 5,
+                        "steps": [
+                          {
+                            "id": "tick",
+                            "type": "rest",
+                            "connectionId": "extra-mock",
+                            "method": "GET",
+                            "path": "/mock/jobs/while-1"
+                          }
+                        ]
+                      },
+                      {
+                        "id": "formCall",
+                        "type": "rest",
+                        "connectionId": "extra-mock",
+                        "method": "POST",
+                        "path": "/mock/form",
+                        "form": { "orderId": "{{input.orderId}}" }
+                      },
+                      {
+                        "id": "gql",
+                        "type": "graphql",
+                        "connectionId": "extra-mock",
+                        "path": "/mock/graphql",
+                        "graphql": "query { order }"
+                      },
+                      {
+                        "id": "soapCall",
+                        "type": "soap",
+                        "connectionId": "extra-mock",
+                        "path": "/mock/soap",
+                        "body": "<Envelope/>"
+                      },
+                      {
+                        "id": "downloadFile",
+                        "type": "rest",
+                        "connectionId": "extra-mock",
+                        "method": "GET",
+                        "path": "/mock/download",
+                        "download": true
+                      },
+                      {
+                        "id": "paged",
+                        "type": "paginate",
+                        "style": "page",
+                        "connectionId": "extra-mock",
+                        "method": "GET",
+                        "path": "/mock/page-number",
+                        "query": { "page": "{{page.number}}" },
+                        "items": "body.items",
+                        "pageSize": 2,
+                        "maxPages": 5
+                      },
+                      {
+                        "id": "saveFile",
+                        "type": "file",
+                        "connectionId": "extra-files",
+                        "operation": "write",
+                        "path": "order.json",
+                        "content": { "orderId": "{{input.orderId}}" }
+                      },
+                      {
+                        "id": "readFile",
+                        "type": "file",
+                        "connectionId": "extra-files",
+                        "operation": "read",
+                        "path": "order.json"
+                      },
+                      {
+                        "id": "ensureTable",
+                        "type": "h2",
+                        "connectionId": "extra-h2",
+                        "operation": "execute",
+                        "sql": "CREATE TABLE IF NOT EXISTS orders (id VARCHAR(20) PRIMARY KEY, status VARCHAR(20))"
+                      },
+                      {
+                        "id": "saveRows",
+                        "type": "transaction",
+                        "connectionId": "extra-h2",
+                        "steps": [
+                          {
+                            "id": "upsertOrder",
+                            "type": "h2",
+                            "operation": "table",
+                            "table": {
+                              "action": "upsert",
+                              "name": "orders",
+                              "keys": ["id"],
+                              "values": { "id": "{{input.orderId}}", "status": "open" }
+                            }
+                          },
+                          {
+                            "id": "markPaid",
+                            "type": "h2",
+                            "operation": "table",
+                            "table": {
+                              "action": "update",
+                              "name": "orders",
+                              "keys": ["id"],
+                              "values": [ { "id": "{{input.orderId}}", "status": "paid" } ]
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                }
+                """);
+
+        ResponseEntity<String> invalid = postEntity("/api/workflows/extra-chain/runs", "{ \"action\": \"start\", \"input\": {} }");
+        assertEquals(400, invalid.getStatusCode().value());
+
+        JsonNode run = post("/api/workflows/extra-chain/runs", """
+                {
+                  "action": "start",
+                  "input": {
+                    "orderId": "1001",
+                    "rows": [
+                      { "id": "1", "status": "open", "region": "east", "amount": 10 },
+                      { "id": "2", "status": "closed", "region": "west", "amount": 5 },
+                      { "id": "3", "status": "open", "region": "east", "amount": 7 }
+                    ],
+                    "nested": [ [1, 2], [3] ]
+                  }
+                }
+                """);
+        assertEquals("succeeded", run.path("status").asText(), run.toString());
+        assertEquals(true, run.path("context").path("steps").path("guarded").path("caught").asBoolean());
+        assertEquals("recovered", run.path("context").path("steps").path("recover").path("body").path("status").asText());
+        assertEquals(2, run.path("context").path("steps").path("picked").size());
+        assertEquals(3, run.path("context").path("steps").path("flat").size());
+        assertEquals(22, run.path("context").path("steps").path("total").path("value").asInt());
+        assertEquals(2, run.path("context").path("steps").path("batches").path("count").asInt());
+        assertEquals("complete", run.path("context").path("steps").path("tick").path("body").path("status").asText());
+        assertEquals("1001", run.path("context").path("steps").path("formCall").path("body").path("orderId").asText());
+        assertEquals("query { order }", run.path("context").path("steps").path("gql").path("body").path("data").path("echo").asText());
+        assertEquals("ok", run.path("context").path("steps").path("soapCall").path("body").path("Envelope").path("Body").path("Result").asText());
+        assertEquals(14, run.path("context").path("steps").path("downloadFile").path("size").asInt());
+        assertEquals(4, run.path("context").path("steps").path("paged").path("count").asInt());
+        assertEquals("1001", run.path("context").path("steps").path("readFile").path("json").path("orderId").asText());
+        assertEquals(true, run.path("context").path("steps").path("saveRows").path("committed").asBoolean());
+
+        post("/api/workflows", """
+                {
+                  "id": "wait-chain",
+                  "definition": {
+                    "steps": [
+                      { "id": "hold", "type": "wait" },
+                      { "id": "afterWait", "type": "map", "value": { "ticket": "{{steps.hold.callback.ticket}}" } }
+                    ]
+                  }
+                }
+                """);
+        JsonNode waiting = post("/api/workflows/wait-chain/runs", "{ \"action\": \"start\", \"async\": true, \"input\": {} }");
+        JsonNode paused = waitForStatus(waiting.path("id").asText(), "paused");
+        assertEquals("paused", paused.path("status").asText());
+        JsonNode resumed = post("/api/runs/" + waiting.path("id").asText(), "{ \"action\": \"callback\", \"payload\": { \"ticket\": \"cb-9\" } }");
+        assertEquals("succeeded", resumed.path("status").asText(), resumed.toString());
+        assertEquals("cb-9", resumed.path("context").path("steps").path("afterWait").path("ticket").asText(), resumed.toString());
+
+        post("/api/workflows", """
+                {
+                  "id": "timeout-chain",
+                  "definition": {
+                    "timeoutMs": 30,
+                    "steps": [
+                      { "id": "slow", "type": "delay", "delayMs": 80 },
+                      { "id": "after", "type": "map", "value": { "ok": true } }
+                    ]
+                  }
+                }
+                """);
+        JsonNode timedOut = post("/api/workflows/timeout-chain/runs", "{ \"action\": \"start\", \"input\": {} }");
+        assertEquals("failed", timedOut.path("status").asText());
+        assertEquals("Workflow timed out", timedOut.path("error").asText());
+    }
+
+    @Test
     void auditsStepInputAndOutputAndRedactsSecrets() throws Exception {
         post("/api/connections", """
                 {

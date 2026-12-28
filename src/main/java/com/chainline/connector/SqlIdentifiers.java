@@ -18,7 +18,7 @@ public final class SqlIdentifiers {
     public static String quote(String dialect, String identifier) {
         String safe = require(identifier, "identifier");
         return switch (dialect) {
-            case "mysql" -> "`" + safe + "`";
+            case "mysql", "h2" -> "`" + safe + "`";
             case "sqlserver" -> "[" + safe + "]";
             case "snowflake" -> "\"" + safe.toUpperCase(Locale.ROOT) + "\"";
             default -> throw new IllegalArgumentException("Unsupported database dialect: " + dialect);

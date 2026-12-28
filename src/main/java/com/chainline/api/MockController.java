@@ -7,7 +7,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -183,5 +185,82 @@ public class MockController {
         ObjectNode body = JsonNodeFactory.instance.objectNode();
         body.put("status", value);
         return body;
+    }
+
+    @PostMapping("/form")
+    public ObjectNode form(@RequestParam Map<String, String> fields) {
+        ObjectNode body = JsonNodeFactory.instance.objectNode();
+        body.put("ok", true);
+        fields.forEach(body::put);
+        return body;
+    }
+
+    @PostMapping("/upload")
+    public ObjectNode upload(@RequestBody(required = false) String body) {
+        ObjectNode result = JsonNodeFactory.instance.objectNode();
+        result.put("ok", true);
+        result.put("bytes", body == null ? 0 : body.length());
+        return result;
+    }
+
+    @GetMapping("/download")
+    public ResponseEntity<byte[]> download() {
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_TYPE, "text/plain")
+                .body("chainline-file".getBytes());
+    }
+
+    @PostMapping("/graphql")
+    public ObjectNode graphql(@RequestBody JsonNode body) {
+        ObjectNode result = JsonNodeFactory.instance.objectNode();
+        ObjectNode data = result.putObject("data");
+        data.put("echo", body.path("query").asText(""));
+        return result;
+    }
+
+    @PostMapping(value = "/soap", produces = MediaType.TEXT_XML_VALUE)
+    public String soap(@RequestBody(required = false) String body) {
+        return "<Envelope><Body><Result>ok</Result></Body></Envelope>";
+    }
+
+    @GetMapping("/token")
+    public ObjectNode token() {
+        ObjectNode body = JsonNodeFactory.instance.objectNode();
+        body.put("access_token", "mock-token");
+        body.put("expires_in", 300);
+        return body;
+    }
+
+    @GetMapping("/page-number")
+    public ObjectNode pageNumber(@RequestParam(defaultValue = "1") int page) {
+        ObjectNode body = JsonNodeFactory.instance.objectNode();
+        var items = body.putArray("items");
+        if (page <= 2) {
+            items.addObject().put("id", "p" + page + "-1");
+            items.addObject().put("id", "p" + page + "-2");
+        }
+        body.put("page", page);
+        return body;
+    }
+
+    @GetMapping("/page-offset")
+    public ObjectNode pageOffset(@RequestParam(defaultValue = "0") int offset, @RequestParam(defaultValue = "2") int limit) {
+        ObjectNode body = JsonNodeFactory.instance.objectNode();
+        var items = body.putArray("items");
+        for (int i = 0; i < limit && offset + i < 5; i++) {
+            items.addObject().put("id", "o-" + (offset + i));
+        }
+        return body;
+    }
+
+    @GetMapping("/page-link")
+    public ResponseEntity<ObjectNode> pageLink(@RequestParam(defaultValue = "1") int page) {
+        ObjectNode body = JsonNodeFactory.instance.objectNode();
+        body.putArray("items").addObject().put("id", "l-" + page);
+        ResponseEntity.BodyBuilder builder = ResponseEntity.ok();
+        if (page < 3) {
+            builder.header("Link", "</mock/page-link?page=" + (page + 1) + ">; rel=\"next\"");
+        }
+        return builder.body(body);
     }
 }

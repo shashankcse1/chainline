@@ -37,16 +37,51 @@ public class JdbcConnector {
             int timeoutSec = Math.max(1, step.path("timeoutMs").asInt(connectionConfig.path("timeoutMs").asInt(properties.getDefaultTimeoutMs())) / 1000);
             connection.setNetworkTimeout(Runnable::run, timeoutSec * 1000);
             String operation = step.path("operation").asText("table").toLowerCase(Locale.ROOT);
-            return switch (operation) {
-                case "table" -> table(dialect, connection, step.path("table"), timeoutSec);
-                case "procedure", "storedprocedure", "stored_procedure" -> procedure(dialect, connection, step.path("procedure"), timeoutSec);
-                case "query" -> query(connection, step, timeoutSec, true);
-                case "execute" -> query(connection, step, timeoutSec, false);
-                default -> StepResult.fail("Unsupported database operation: " + operation, null);
-            };
+            return executeOn(dialect, connection, step, timeoutSec);
         } catch (Exception ex) {
             return StepResult.fail(ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage(), null);
         }
+    }
+
+    public StepResult executeTransaction(String kind, JsonNode connectionConfig, JsonNode steps) {
+        String dialect = normalizeKind(kind);
+        try (Connection connection = open(dialect, connectionConfig)) {
+            connection.setAutoCommit(false);
+            ObjectNode output = mapper.createObjectNode();
+            ObjectNode results = output.putObject("steps");
+            try {
+                if (steps != null && steps.isArray()) {
+                    for (JsonNode step : steps) {
+                        int timeoutSec = Math.max(1, step.path("timeoutMs").asInt(connectionConfig.path("timeoutMs").asInt(properties.getDefaultTimeoutMs())) / 1000);
+                        StepResult result = executeOn(dialect, connection, step, timeoutSec);
+                        results.set(step.path("id").asText("step"), result.output() == null ? mapper.nullNode() : result.output());
+                        if (!result.success()) {
+                            connection.rollback();
+                            return StepResult.fail(result.error(), output);
+                        }
+                    }
+                }
+                connection.commit();
+                output.put("committed", true);
+                return StepResult.ok(output);
+            } catch (Exception ex) {
+                connection.rollback();
+                return StepResult.fail(ex.getMessage(), output);
+            }
+        } catch (Exception ex) {
+            return StepResult.fail(ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage(), null);
+        }
+    }
+
+    private StepResult executeOn(String dialect, Connection connection, JsonNode step, int timeoutSec) throws SQLException {
+        String operation = step.path("operation").asText("table").toLowerCase(Locale.ROOT);
+        return switch (operation) {
+            case "table" -> table(dialect, connection, step.path("table"), timeoutSec);
+            case "procedure", "storedprocedure", "stored_procedure" -> procedure(dialect, connection, step.path("procedure"), timeoutSec);
+            case "query" -> query(connection, step, timeoutSec, true);
+            case "execute" -> query(connection, step, timeoutSec, false);
+            default -> StepResult.fail("Unsupported database operation: " + operation, null);
+        };
     }
 
     public StepResult test(String kind, JsonNode connectionConfig) {
@@ -75,6 +110,7 @@ public class JdbcConnector {
             case "select" -> select(dialect, connection, table, qualified, timeoutSec);
             case "insert" -> insert(dialect, connection, table, qualified, timeoutSec);
             case "update" -> update(dialect, connection, table, qualified, timeoutSec);
+            case "upsert", "merge" -> upsert(dialect, connection, table, qualified, timeoutSec);
             case "delete" -> delete(dialect, connection, table, qualified, timeoutSec);
             default -> StepResult.fail("Unsupported table action: " + action, null);
         };
@@ -146,8 +182,11 @@ public class JdbcConnector {
     private StepResult update(String dialect, Connection connection, JsonNode table, String qualified, int timeoutSec)
             throws SQLException {
         JsonNode values = table.get("values");
+        if (values != null && values.isArray()) {
+            return bulkUpdate(dialect, connection, table, qualified, timeoutSec);
+        }
         if (values == null || !values.isObject() || values.isEmpty()) {
-            throw new IllegalArgumentException("Update requires a values object");
+            throw new IllegalArgumentException("Update requires a values object or array");
         }
         Where where = where(dialect, table.get("where"));
         if (where.params.isEmpty()) {
@@ -161,6 +200,102 @@ public class JdbcConnector {
         });
         params.addAll(where.params);
         String sql = "UPDATE " + qualified + " SET " + String.join(", ", assignments) + where.sql;
+        return runUpdate(connection, sql, params, timeoutSec);
+    }
+
+    private StepResult bulkUpdate(String dialect, Connection connection, JsonNode table, String qualified, int timeoutSec)
+            throws SQLException {
+        JsonNode rows = table.get("values");
+        List<String> keys = columns(table.get("keys"));
+        if (keys.isEmpty()) {
+            throw new IllegalArgumentException("Bulk update requires keys");
+        }
+        int updated = 0;
+        for (JsonNode row : rows) {
+            if (!row.isObject()) {
+                throw new IllegalArgumentException("Bulk update values must be objects");
+            }
+            ObjectNode copy = mapper.createObjectNode();
+            ObjectNode where = mapper.createObjectNode();
+            row.fields().forEachRemaining(entry -> {
+                if (keys.contains(entry.getKey())) {
+                    where.set(entry.getKey(), entry.getValue());
+                } else {
+                    copy.set(entry.getKey(), entry.getValue());
+                }
+            });
+            ObjectNode one = table.deepCopy();
+            one.set("values", copy);
+            one.set("where", where);
+            StepResult result = update(dialect, connection, one, qualified, timeoutSec);
+            if (!result.success()) {
+                return result;
+            }
+            updated += result.output().path("updateCount").asInt();
+        }
+        ObjectNode output = mapper.createObjectNode();
+        output.put("updateCount", updated);
+        output.put("rowCount", rows.size());
+        return StepResult.ok(output);
+    }
+
+    private StepResult upsert(String dialect, Connection connection, JsonNode table, String qualified, int timeoutSec)
+            throws SQLException {
+        JsonNode values = table.get("values");
+        if (values != null && values.isArray()) {
+            int updated = 0;
+            for (JsonNode row : values) {
+                ObjectNode one = table.deepCopy();
+                one.set("values", row);
+                StepResult result = upsert(dialect, connection, one, qualified, timeoutSec);
+                if (!result.success()) {
+                    return result;
+                }
+                updated += result.output().path("updateCount").asInt();
+            }
+            ObjectNode output = mapper.createObjectNode();
+            output.put("updateCount", updated);
+            output.put("rowCount", values.size());
+            return StepResult.ok(output);
+        }
+        if (values == null || !values.isObject() || values.isEmpty()) {
+            throw new IllegalArgumentException("Upsert requires a values object or array of objects");
+        }
+        List<String> keys = columns(table.get("keys"));
+        if (keys.isEmpty()) {
+            throw new IllegalArgumentException("Upsert requires keys");
+        }
+        List<String> columns = new ArrayList<>();
+        List<Object> params = new ArrayList<>();
+        values.fields().forEachRemaining(entry -> {
+            columns.add(SqlIdentifiers.require(entry.getKey(), "column"));
+            params.add(jdbcValue(entry.getValue()));
+        });
+        String columnSql = String.join(", ", columns.stream().map(column -> SqlIdentifiers.quote(dialect, column)).toList());
+        String marks = String.join(", ", columns.stream().map(column -> "?").toList());
+        String sql;
+        if ("mysql".equals(dialect) || "h2".equals(dialect)) {
+            List<String> updates = columns.stream()
+                    .filter(column -> !keys.contains(column))
+                    .map(column -> SqlIdentifiers.quote(dialect, column) + " = VALUES(" + SqlIdentifiers.quote(dialect, column) + ")")
+                    .toList();
+            sql = "INSERT INTO " + qualified + " (" + columnSql + ") VALUES (" + marks + ")"
+                    + (updates.isEmpty() ? "" : " ON DUPLICATE KEY UPDATE " + String.join(", ", updates));
+        } else {
+            String on = String.join(" AND ", keys.stream()
+                    .map(key -> "target." + SqlIdentifiers.quote(dialect, key) + " = source." + SqlIdentifiers.quote(dialect, key))
+                    .toList());
+            String updates = String.join(", ", columns.stream()
+                    .filter(column -> !keys.contains(column))
+                    .map(column -> "target." + SqlIdentifiers.quote(dialect, column) + " = source." + SqlIdentifiers.quote(dialect, column))
+                    .toList());
+            String sourceCols = String.join(", ", columns.stream().map(column -> "?").toList());
+            sql = "MERGE INTO " + qualified + " AS target USING (VALUES (" + sourceCols + ")) AS source (" + columnSql + ") ON " + on
+                    + (updates.isBlank() ? "" : " WHEN MATCHED THEN UPDATE SET " + updates)
+                    + " WHEN NOT MATCHED THEN INSERT (" + columnSql + ") VALUES ("
+                    + String.join(", ", columns.stream().map(column -> "source." + SqlIdentifiers.quote(dialect, column)).toList())
+                    + ")";
+        }
         return runUpdate(connection, sql, params, timeoutSec);
     }
 
@@ -366,6 +501,7 @@ public class JdbcConnector {
                 case "mysql" -> mysqlUrl(config);
                 case "sqlserver" -> sqlServerUrl(config);
                 case "snowflake" -> snowflakeUrl(config, props);
+                case "h2" -> "jdbc:h2:mem:" + config.path("database").asText("chainline") + ";MODE=MySQL;DB_CLOSE_DELAY=-1";
                 default -> throw new IllegalArgumentException("Unsupported database kind: " + dialect);
             };
         }
@@ -430,6 +566,7 @@ public class JdbcConnector {
             case "mysql" -> "mysql";
             case "sqlserver", "mssql", "sql_server" -> "sqlserver";
             case "snowflake" -> "snowflake";
+            case "h2" -> "h2";
             default -> throw new IllegalArgumentException("Unsupported database kind: " + kind);
         };
     }

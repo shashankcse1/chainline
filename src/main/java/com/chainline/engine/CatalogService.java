@@ -2,10 +2,13 @@ package com.chainline.engine;
 
 import com.chainline.api.ApiException;
 import com.chainline.audit.AuditService;
+import com.chainline.connector.FileConnector;
 import com.chainline.connector.JdbcConnector;
 import com.chainline.connector.JndiConnector;
 import com.chainline.connector.RestConnector;
+import com.chainline.connector.SftpConnector;
 import com.chainline.connector.StepResult;
+import com.chainline.connector.StorageConnector;
 import com.chainline.domain.EnvSecrets;
 import com.chainline.domain.Ids;
 import com.chainline.domain.Jsons;
@@ -29,7 +32,9 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class CatalogService {
-    private static final Set<String> KINDS = Set.of("rest", "mysql", "sqlserver", "snowflake", "script", "ad", "jndi", "ldap");
+    private static final Set<String> KINDS = Set.of(
+            "rest", "mysql", "sqlserver", "snowflake", "h2", "script", "ad", "jndi", "ldap",
+            "file", "sftp", "storage", "blob", "s3");
     private final ConnectionRepository connections;
     private final ScriptRepository scripts;
     private final WorkflowRepository workflows;
@@ -40,6 +45,9 @@ public class CatalogService {
     private final JdbcConnector jdbcConnector;
     private final JndiConnector jndiConnector;
     private final EnvSecrets envSecrets;
+    private final FileConnector fileConnector;
+    private final SftpConnector sftpConnector;
+    private final StorageConnector storageConnector;
 
     public CatalogService(
             ConnectionRepository connections,
@@ -51,7 +59,10 @@ public class CatalogService {
             RestConnector restConnector,
             JdbcConnector jdbcConnector,
             JndiConnector jndiConnector,
-            EnvSecrets envSecrets) {
+            EnvSecrets envSecrets,
+            FileConnector fileConnector,
+            SftpConnector sftpConnector,
+            StorageConnector storageConnector) {
         this.connections = connections;
         this.scripts = scripts;
         this.workflows = workflows;
@@ -62,6 +73,9 @@ public class CatalogService {
         this.jdbcConnector = jdbcConnector;
         this.jndiConnector = jndiConnector;
         this.envSecrets = envSecrets;
+        this.fileConnector = fileConnector;
+        this.sftpConnector = sftpConnector;
+        this.storageConnector = storageConnector;
     }
 
     public List<ObjectNode> listConnections() {
@@ -84,7 +98,7 @@ public class CatalogService {
         }
         String kind = normalizeKind(body.path("kind").asText(""));
         if (!KINDS.contains(kind)) {
-            throw new ApiException(400, "kind must be rest, mysql, sqlserver, snowflake, script, or ad");
+            throw new ApiException(400, "kind must be rest, mysql, sqlserver, snowflake, h2, script, ad, file, sftp, or storage");
         }
         ConnectionEntity entity = connections.findById(id).orElse(null);
         if (create && entity != null) {
@@ -122,9 +136,12 @@ public class CatalogService {
         JsonNode config = envSecrets.resolve(jsons.read(entity.getConfigJson()));
         StepResult result = switch (entity.getKind()) {
             case "rest" -> restConnector.test(config);
-            case "mysql", "sqlserver", "snowflake" -> jdbcConnector.test(entity.getKind(), config);
+            case "mysql", "sqlserver", "snowflake", "h2" -> jdbcConnector.test(entity.getKind(), config);
             case "ad" -> jndiConnector.test(config);
             case "script" -> StepResult.ok(jsons.toNode(Map.of("ok", true, "runtime", config.path("runtime").asText("bash"))));
+            case "file" -> fileConnector.test(config);
+            case "sftp" -> sftpConnector.test(config);
+            case "storage", "blob", "s3" -> storageConnector.test(config);
             default -> StepResult.fail("Unsupported connection kind", null);
         };
         audit.record("connection.test", "connection", id, null, Map.of("success", result.success()));
@@ -290,6 +307,8 @@ public class CatalogService {
         String value = kind == null ? "" : kind.toLowerCase(Locale.ROOT);
         return switch (value) {
             case "jndi", "ldap", "activedirectory", "active-directory" -> "ad";
+            case "mssql", "sql_server" -> "sqlserver";
+            case "blob", "s3" -> "storage";
             default -> value;
         };
     }

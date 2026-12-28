@@ -1,6 +1,6 @@
 # Chainline
 
-Chainline is a Java microservice that runs configuration-defined integration chains. A workflow can mix REST calls, MySQL, SQL Server, Snowflake, Active Directory JNDI calls, and bash or PowerShell scripts. Each step can read the run input or any earlier step output. No application code is required to add a new chain: connections, scripts, and workflows are JSON or YAML.
+Chainline is a Java microservice that runs configuration-defined integration chains. A workflow can mix REST calls, MySQL, SQL Server, Snowflake, Active Directory JNDI calls, bash or PowerShell scripts, files, SFTP, and object storage. Each step can read the run input or any earlier step output. No application code is required to add a new chain: connections, scripts, and workflows are JSON or YAML.
 
 ## Contents
 
@@ -16,8 +16,11 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - [Control flow](#control-flow)
 - [If / else](#if--else)
 - [Switch](#switch)
+- [Try / catch / finally](#try--catch--finally)
+- [Delay, while, wait, and timeout](#delay-while-wait-and-timeout)
 - [Serial and parallel](#serial-and-parallel)
 - [Data handling](#data-handling)
+- [Input validation](#input-validation)
 - [Inbound triggers](#inbound-triggers)
 - [Caller response](#caller-response)
 - [Conditions, retries, and circuit breaking](#conditions-retries-and-circuit-breaking)
@@ -29,19 +32,23 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 ## What it does
 
 - REST connections with GET, POST, PUT, PATCH, DELETE, HEAD, and OPTIONS
-- REST auth: none, basic, bearer, API key in a header or query string, custom headers, and OAuth2 client credentials
-- Database connections for MySQL, SQL Server, and Snowflake
+- REST payloads: JSON, form posts, multipart file upload, and file download
+- REST auth: none, basic, bearer, API key in a header or query string, custom headers, OAuth2 client credentials, mutual TLS, Azure AD, and managed identity
+- GraphQL and SOAP/XML calls on a REST connection
+- Database connections for MySQL, SQL Server, Snowflake, and H2
 - Active Directory connections over JNDI/LDAP, including search, lookup, authenticate, add, modify, delete, and compare
-- Database steps for table select/insert/update/delete and stored procedure calls
+- File, SFTP, and object-storage connections
+- Database steps for table select/insert/update/delete/upsert, bulk update, stored procedures, and a transaction around several SQL steps
 - Bulk table inserts from an array of row objects
 - Optional parameterized SQL `query` and `execute` operations
 - Saved bash or PowerShell scripts, with step arguments passed as JSON on stdin
 - Sequential chaining of any combination of those step types
-- Control flow: `if`/`else` and `switch` steps, including branches inside a workflow and on the caller response
+- Control flow: `if`/`else`, `switch`, `try`/`catch`/`finally`, `delay`, `while`, and `wait` for an external callback
 - Serial groups, parallel joins on worker threads, parallel `forEach`, and workflow-level `mode`
 - Sub-workflows, nested `forEach`, and compensation
 - Template mapping such as `{{input.orderId}}`, `{{steps.fetchOrder.body.customerId}}`, and `{{steps.search.body.0.id}}`
-- Config-only `map` steps, `assert` rules, REST or database pagination, and poll-until
+- Config-only `map` steps, `assert` rules, array helpers, chunking, REST or database pagination, and poll-until
+- Input validation before a run starts, a whole-run timeout, and loop guards on `while` and nested workflows
 - Array responses and nested `forEach` over arrays
 - Optional `failOnEmpty` so HTTP 200 with an empty array can be tracked as a failed step
 - Webhook and schedule triggers
@@ -103,9 +110,9 @@ A workflow definition looks like this:
 }
 ```
 
-Optional definition fields: `mode`, `maxConcurrency`, `resilience`, `trigger`, `compensate`, and `response`. `mode` is `serial` by default. `"mode": "parallel"` runs the top-level steps together.
+Optional definition fields: `mode`, `maxConcurrency`, `resilience`, `trigger`, `compensate`, `response`, `input`, and `timeoutMs`. `mode` is `serial` by default. `"mode": "parallel"` runs the top-level steps together. `input` validates the run payload before the first step. `timeoutMs` fails the whole run if it is still going after that many milliseconds.
 
-Every step needs an `id`. Connector steps also need `type` and `connectionId`. An `if`/`else` step can use `"type": "if"` or just `if` / `then` / `else`. A `switch` step can use `"type": "switch"` or just `switch` / `cases` / `default`. Other control-flow and data steps use `type` values such as `serial`, `parallel`, `workflow`, `map`, `paginate`, and `poll`. A `forEach` step needs `forEach` and nested `steps`. A `forEach` step can also set `"mode": "parallel"`.
+Every step needs an `id`. Connector steps also need `type` and `connectionId`. An `if`/`else` step can use `"type": "if"` or just `if` / `then` / `else`. A `switch` step can use `"type": "switch"` or just `switch` / `cases` / `default`. Other control-flow and data steps use `type` values such as `serial`, `parallel`, `workflow`, `map`, `paginate`, `poll`, `try`, `delay`, `while`, `wait`, `filter`, `flatten`, `groupBy`, `aggregate`, `chunk`, and `transaction`. A `forEach` step needs `forEach` and nested `steps`. A `forEach` step can also set `"mode": "parallel"`.
 
 ## Chaining and templates
 
@@ -258,10 +265,13 @@ Authentication lives on the **connection**, not on each step. Every step that us
 
 | Kind | Auth |
 | --- | --- |
-| `rest` | `auth.type`: `none`, `basic`, `bearer`, `apiKey`, `custom`, `oauth2ClientCredentials` |
-| `mysql`, `sqlserver`, `snowflake` | `username` and `password`. Snowflake can also use `account`, `warehouse`, `role`, and `privateKey`. |
+| `rest` | `auth.type`: `none`, `basic`, `bearer`, `apiKey`, `custom`, `oauth2ClientCredentials`, `azureAd`, `azureManagedIdentity`. Optional `tls` for mutual TLS. |
+| `mysql`, `sqlserver`, `snowflake`, `h2` | `username` and `password`. Snowflake can also use `account`, `warehouse`, `role`, and `privateKey`. H2 can use `jdbcUrl` or `database`. |
 | `ad` | JNDI bind with `bindDn` or `username`, plus `password` |
 | `script` | Local runtime only: `bash` or `powershell` |
+| `file` | Local directory `root`. Paths stay inside that root. |
+| `sftp` | `host`, `port`, `username`, and `password` or `privateKey` |
+| `storage`, `blob`, `s3` | REST `baseUrl` plus the same REST auth options |
 
 Create a REST connection:
 
@@ -330,7 +340,45 @@ curl -s http://127.0.0.1:43147/api/connections -H 'Content-Type: application/jso
 }
 ```
 
-REST connection fields: `baseUrl`, `auth`, `defaultHeaders`, `defaultQuery`, `timeoutMs`, `healthPath`.
+**Azure AD client credentials**
+
+```json
+"auth": {
+  "type": "azureAd",
+  "tenantId": "00000000-0000-0000-0000-000000000000",
+  "clientId": "chainline",
+  "clientSecret": "secret",
+  "scope": "https://graph.microsoft.com/.default"
+}
+```
+
+`tokenUrl` is optional. When it is omitted, Chainline uses `https://login.microsoftonline.com/{tenantId}/oauth2/v2.0/token`.
+
+**Azure managed identity**
+
+```json
+"auth": {
+  "type": "azureManagedIdentity",
+  "resource": "https://management.azure.com/",
+  "clientId": "optional-user-assigned-id"
+}
+```
+
+On Azure this calls the instance metadata endpoint. For a local test, set `tokenUrl` to a mock that returns `access_token`.
+
+**Mutual TLS**
+
+```json
+"tls": {
+  "keystore": "/etc/chainline/client.p12",
+  "keystorePassword": "${CLIENT_KEYSTORE_PASSWORD}",
+  "keystoreType": "PKCS12",
+  "truststore": "/etc/chainline/trust.p12",
+  "truststorePassword": "${CLIENT_TRUSTSTORE_PASSWORD}"
+}
+```
+
+REST connection fields: `baseUrl`, `auth`, `defaultHeaders`, `defaultQuery`, `timeoutMs`, `healthPath`, and optional `tls`.
 
 ### Database connections
 
@@ -413,16 +461,25 @@ The sample `orders-mysql` connection uses `${ORDERS_MYSQL_PASSWORD}`. Export tha
 | Type | Needs | Purpose |
 | --- | --- | --- |
 | `rest` | `connectionId` | HTTP call |
-| `mysql`, `sqlserver`, `snowflake`, `database` | `connectionId` | Table, procedure, or SQL |
+| `graphql` | `connectionId`, `graphql` | GraphQL POST |
+| `soap` | `connectionId`, `body` | SOAP/XML POST |
+| `mysql`, `sqlserver`, `snowflake`, `h2`, `database` | `connectionId` | Table, procedure, or SQL |
 | `ad`, `jndi`, `ldap` | `connectionId` | Active Directory JNDI call |
 | `script` | `connectionId`, `scriptId` | bash or PowerShell |
+| `file`, `sftp`, `storage` | `connectionId`, `operation`, `path` | Read, write, list, or delete |
 | `if` | `if` or `when`, plus `then` / `else` | Choose one branch |
 | `switch` | `switch` or `on`, `cases`, optional `default` | Choose one case |
+| `try` | `try`, optional `catch` and `finally` | Catch a failed child without failing the run |
+| `delay` | `delayMs` | Wait, then continue |
+| `while` | `while` or `until`, nested `steps` | Repeat until the condition is false |
+| `wait` | none | Pause until an external callback |
 | `serial` | nested `steps` | Run children one after another as one group |
 | `parallel` | nested `steps` | Run independent children on worker threads, then join |
 | `workflow` | `workflowId` | Run another workflow as one step |
 | `map` | `value` | Reshape JSON from templates |
-| `paginate` | `connectionId`, `items`, `next` | Follow pages until done |
+| `filter`, `flatten`, `groupBy`, `aggregate`, `chunk` | `items` | Array helpers |
+| `transaction` | `connectionId`, nested SQL `steps` | Commit or roll back several SQL steps together |
+| `paginate` | `connectionId`, `items` | Follow pages until done |
 | `poll` | `connectionId`, `until` | Repeat a call until a condition matches |
 | `forEach` | `forEach` and nested `steps` | Run inner steps once per array item, serial by default |
 
@@ -430,13 +487,61 @@ Common step fields: `id`, `type`, `connectionId`, `when`, `timeoutMs`, `failOnEm
 
 ### REST
 
-REST step fields: `method`, `path`, `query`, `headers`, `body`, `contentType`, `timeoutMs`, `acceptErrorStatus`, `failOnEmpty`.
+REST step fields: `method`, `path`, `query`, `headers`, `body`, `form`, `multipart`, `download`, `contentType`, `timeoutMs`, `acceptErrorStatus`, `failOnEmpty`.
 
 `body` can be an object, an array, or a template that resolves to either. By default, a status outside 200-299 fails the step. Set `"acceptErrorStatus": true` to keep that response as a successful step.
 
+**Form post**
+
+```json
+{
+  "id": "submitOrder",
+  "type": "rest",
+  "connectionId": "local-mock",
+  "method": "POST",
+  "path": "/mock/form",
+  "form": { "orderId": "{{input.orderId}}" }
+}
+```
+
+**Multipart upload**
+
+```json
+{
+  "id": "uploadInvoice",
+  "type": "rest",
+  "connectionId": "orders-api",
+  "method": "POST",
+  "path": "/invoices",
+  "multipart": {
+    "fields": { "orderId": "{{input.orderId}}" },
+    "files": [
+      { "name": "file", "filename": "invoice.txt", "contentType": "text/plain", "content": "{{steps.readInvoice.content}}" }
+    ]
+  }
+}
+```
+
+**File download**
+
+```json
+{
+  "id": "downloadInvoice",
+  "type": "rest",
+  "connectionId": "orders-api",
+  "method": "GET",
+  "path": "/invoices/{{input.orderId}}",
+  "download": true
+}
+```
+
+A download stores `status`, `headers`, `size`, `contentType`, and `base64`.
+
+XML responses, including SOAP, are parsed into JSON under `body`. The original text stays in `raw`.
+
 ### Database
 
-Database table step: `operation: "table"` with `action` `select`, `insert`, `update`, or `delete`, plus `name`, optional `schema`, `columns`, `where`, `values`, and `limit`. `update` and `delete` require `where`.
+Database table step: `operation: "table"` with `action` `select`, `insert`, `update`, `upsert`, or `delete`, plus `name`, optional `schema`, `columns`, `where`, `values`, `keys`, and `limit`. `update` and `delete` require `where`, unless `update` receives a `values` array and `keys` for a bulk update. `upsert` requires `keys`.
 
 Table read:
 
@@ -478,7 +583,46 @@ Stored procedure step: `operation: "procedure"` with `name`, optional `schema`, 
 }
 ```
 
-Snowflake uses the same table and procedure shapes with `"type": "snowflake"`. Parameterized SQL uses `operation: "query"` or `"execute"` with `sql` and `params`.
+Snowflake uses the same table and procedure shapes with `"type": "snowflake"`. Parameterized SQL uses `operation: "query"` or `"execute"` with `sql` and `params`. H2 uses `"type": "h2"` and is useful for local checks.
+
+**Upsert**
+
+```json
+{
+  "id": "saveOrder",
+  "type": "mysql",
+  "connectionId": "orders-mysql",
+  "operation": "table",
+  "table": {
+    "action": "upsert",
+    "name": "orders",
+    "keys": ["id"],
+    "values": { "id": "{{input.orderId}}", "status": "open" }
+  }
+}
+```
+
+MySQL and H2 use `INSERT ... ON DUPLICATE KEY UPDATE`. SQL Server and Snowflake use `MERGE`.
+
+**Bulk update**
+
+```json
+{
+  "id": "markPaid",
+  "type": "mysql",
+  "connectionId": "orders-mysql",
+  "operation": "table",
+  "table": {
+    "action": "update",
+    "name": "orders",
+    "keys": ["id"],
+    "values": [
+      { "id": "1001", "status": "paid" },
+      { "id": "1002", "status": "paid" }
+    ]
+  }
+}
+```
 
 ### Active Directory JNDI steps
 
@@ -669,6 +813,51 @@ Modify attributes with `operation` `add`, `replace`, or `remove`:
 ```
 
 Delete and compare use `dn`. Compare also needs `attribute` and `value`. Add stores `created: true`. Modify stores `modified: true`. Delete stores `deleted: true`. Compare stores `matched: true` or `false`.
+
+### GraphQL and SOAP
+
+A GraphQL step uses a REST connection. Chainline POSTs `{ "query", "variables" }` unless the step already has `body`.
+
+```json
+{
+  "id": "lookupOrder",
+  "type": "graphql",
+  "connectionId": "local-mock",
+  "path": "/mock/graphql",
+  "graphql": "query($id: ID!) { order(id: $id) { status } }",
+  "variables": { "id": "{{input.orderId}}" }
+}
+```
+
+A SOAP step POSTs XML and parses the XML response:
+
+```json
+{
+  "id": "submitSoap",
+  "type": "soap",
+  "connectionId": "local-mock",
+  "path": "/mock/soap",
+  "soapAction": "SubmitOrder",
+  "body": "<Envelope><Body><OrderId>{{input.orderId}}</OrderId></Body></Envelope>"
+}
+```
+
+### File, SFTP, and object storage
+
+`operation` is `read`, `write`, `list`, or `delete`. `write` accepts `content` as text or JSON, or `base64` for bytes.
+
+```json
+{
+  "id": "saveOrderFile",
+  "type": "file",
+  "connectionId": "local-files",
+  "operation": "write",
+  "path": "orders/{{input.orderId}}.json",
+  "content": { "orderId": "{{input.orderId}}" }
+}
+```
+
+SFTP uses the same step shape with `"type": "sftp"`. Object storage uses `"type": "storage"` and sends GET, PUT, or DELETE to the connection `baseUrl`.
 
 ### Script steps
 
@@ -927,6 +1116,95 @@ curl -s http://127.0.0.1:43147/api/workflows/branch-and-switch/runs \
   -H 'Content-Type: application/json' \
   -d '{ "action": "start", "input": { "q": "riley.chen", "status": "open" } }'
 ```
+
+### Try / catch / finally
+
+Use `try` when a failed step should take an error path and the rest of the run should continue.
+
+```json
+{
+  "id": "guarded",
+  "type": "try",
+  "try": [
+    {
+      "id": "postErp",
+      "type": "rest",
+      "connectionId": "local-mock",
+      "method": "GET",
+      "path": "/mock/erp"
+    }
+  ],
+  "catch": [
+    {
+      "id": "recover",
+      "type": "map",
+      "value": { "status": "recovered", "error": "{{error}}" }
+    }
+  ],
+  "finally": [
+    { "id": "after", "type": "map", "value": { "done": true } }
+  ]
+}
+```
+
+If `try` fails and `catch` succeeds, the try step succeeds and later steps still run. `{{error}}` is available inside `catch`. If `catch` is missing or also fails, the run fails. `finally` always runs after `try` and `catch`, unless the run is paused.
+
+The try output includes `caught`, plus the child outputs under `try`, `catch`, and `finally`.
+
+### Delay, while, wait, and timeout
+
+**Delay** waits, then continues:
+
+```json
+{ "id": "pauseBriefly", "type": "delay", "delayMs": 30000 }
+```
+
+**While** repeats nested steps while a condition stays true. This is a general loop, separate from poll-until.
+
+```json
+{
+  "id": "untilDone",
+  "type": "while",
+  "while": { "path": "steps.tick.body.status", "notEquals": "complete" },
+  "maxIterations": 10,
+  "steps": [
+    {
+      "id": "tick",
+      "type": "rest",
+      "connectionId": "local-mock",
+      "method": "GET",
+      "path": "/mock/jobs/{{input.jobId}}"
+    }
+  ]
+}
+```
+
+`maxIterations` defaults to `25` and cannot exceed `100`. If the condition is still true after that many loops, the step fails with `while exceeded maxIterations`. Nested workflows also stop at depth 8 and refuse a workflow that calls itself.
+
+**Wait** pauses the run until an external system posts a callback:
+
+```json
+{ "id": "hold", "type": "wait" }
+```
+
+```bash
+curl -s http://127.0.0.1:43147/api/runs/<runId> \
+  -H 'Content-Type: application/json' \
+  -d '{ "action": "callback", "payload": { "ticket": "cb-9" } }'
+```
+
+The callback resumes the run. Later steps read `{{steps.hold.callback.ticket}}`.
+
+**Whole-run timeout** belongs on the workflow definition:
+
+```json
+{
+  "timeoutMs": 15000,
+  "steps": [ ]
+}
+```
+
+If the run is still going after `timeoutMs`, it fails with `Workflow timed out`.
 
 ### Sub-workflows
 
@@ -1201,6 +1479,110 @@ curl -s http://127.0.0.1:43147/api/workflows/workflow-parallel/runs \
 
 ## Data handling
 
+### Input validation
+
+A workflow can reject a bad payload before any step runs:
+
+```json
+{
+  "input": {
+    "required": ["orderId"],
+    "properties": {
+      "orderId": { "type": "string" },
+      "rows": { "type": "array" }
+    }
+  },
+  "steps": [ ]
+}
+```
+
+A missing required field, or a value of the wrong type, returns HTTP 400. Supported types are `string`, `number`, `integer`, `boolean`, `object`, and `array`.
+
+### Array helpers
+
+```json
+{ "id": "picked", "type": "filter", "items": "{{input.rows}}", "where": { "path": "status", "equals": "open" } }
+```
+
+```json
+{ "id": "flat", "type": "flatten", "items": "{{input.nested}}" }
+```
+
+```json
+{ "id": "grouped", "type": "groupBy", "items": "{{steps.picked}}", "by": "region" }
+```
+
+```json
+{ "id": "total", "type": "aggregate", "items": "{{input.rows}}", "op": "sum", "path": "amount" }
+```
+
+`aggregate.op` can be `count`, `sum`, `min`, `max`, or `avg`. `filter.where` uses the same condition fields as `when`: `path`, `equals`, `notEquals`, `truthy`, and `exists`. Inside a filter, `path` is relative to the current item.
+
+### Chunking
+
+Chunking splits a large array so later steps can send batches instead of one call per row:
+
+```json
+{ "id": "batches", "type": "chunk", "items": "{{input.rows}}", "size": 50 }
+```
+
+The output is `{ "size": 50, "count": 10, "chunks": [ ... ] }`. A later `forEach` can post each chunk:
+
+```json
+{
+  "id": "sendBatches",
+  "forEach": "{{steps.batches.chunks}}",
+  "steps": [
+    {
+      "id": "postBatch",
+      "type": "rest",
+      "connectionId": "orders-api",
+      "method": "POST",
+      "path": "/orders/batch",
+      "body": "{{item}}"
+    }
+  ]
+}
+```
+
+### Transaction
+
+A `transaction` step runs several SQL steps on one connection and commits only if every child succeeds:
+
+```json
+{
+  "id": "saveRows",
+  "type": "transaction",
+  "connectionId": "orders-mysql",
+  "steps": [
+    {
+      "id": "upsertOrder",
+      "type": "mysql",
+      "operation": "table",
+      "table": {
+        "action": "upsert",
+        "name": "orders",
+        "keys": ["id"],
+        "values": { "id": "{{input.orderId}}", "status": "open" }
+      }
+    },
+    {
+      "id": "markPaid",
+      "type": "mysql",
+      "operation": "table",
+      "table": {
+        "action": "update",
+        "name": "orders",
+        "keys": ["id"],
+        "values": [ { "id": "{{input.orderId}}", "status": "paid" } ]
+      }
+    }
+  ]
+}
+```
+
+If any child fails, the transaction rolls back. The successful output includes `committed: true` and each child result under `steps`.
+
 ### Map step
 
 ```json
@@ -1256,12 +1638,66 @@ A single rule object is also valid. Supported checks: `equals`, `notEquals`, `ex
 
 | Field | Default | Purpose |
 | --- | --- | --- |
+| `style` | `cursor` | `cursor`, `page`, `offset`, or `link` |
 | `items` | `body.items` | Array path on each page output |
-| `next` | `body.next` | Cursor path. Empty or missing stops the loop |
+| `next` | `body.next` | Cursor path. Empty or missing stops a cursor loop |
 | `maxPages` | `20` | Safety limit. Exceeding it fails the step |
-| `pageSize` | `50` | Used only to compute `{{page.offset}}` |
+| `pageSize` | `50` | Page size for `page` and `offset` |
+| `startPage` | `1` | First page number when `style` is `page` |
 
-The engine repeats the call, appends `items`, and stops when `next` is empty. `{{page.cursor}}`, `{{page.index}}`, and `{{page.offset}}` are available on each page. Database selects can page with `"limit"` and a `where` or query value from `{{page.offset}}`.
+The engine repeats the call, appends `items`, and stops when the chosen style is done. `{{page.cursor}}`, `{{page.index}}`, `{{page.number}}`, `{{page.offset}}`, and `{{page.size}}` are available on each page. Database selects can page with `"limit"` and a `where` or query value from `{{page.offset}}`.
+
+**Page number**
+
+```json
+{
+  "id": "byPage",
+  "type": "paginate",
+  "style": "page",
+  "connectionId": "local-mock",
+  "method": "GET",
+  "path": "/mock/page-number",
+  "query": { "page": "{{page.number}}" },
+  "items": "body.items",
+  "pageSize": 2,
+  "maxPages": 5
+}
+```
+
+**Offset**
+
+```json
+{
+  "id": "byOffset",
+  "type": "paginate",
+  "style": "offset",
+  "connectionId": "local-mock",
+  "method": "GET",
+  "path": "/mock/page-offset",
+  "query": { "offset": "{{page.offset}}", "limit": "{{page.size}}" },
+  "items": "body.items",
+  "pageSize": 2
+}
+```
+
+`page` and `offset` stop when a page returns fewer items than `pageSize`.
+
+**Link header**
+
+```json
+{
+  "id": "byLink",
+  "type": "paginate",
+  "style": "link",
+  "connectionId": "local-mock",
+  "method": "GET",
+  "path": "/mock/page-link",
+  "items": "body.items",
+  "maxPages": 5
+}
+```
+
+`link` follows `Link: <url>; rel="next"` until that header is missing. The next URL can be absolute or relative to the connection.
 
 The step output is:
 
@@ -1569,6 +2005,7 @@ curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
 | `{ "action": "resume" }` | `/api/runs/{runId}` | Resumes a paused or failed run |
 | `{ "action": "resume", "runId": "<runId>" }` | `/api/runs` or `/api/workflows/{workflowId}/runs` | Resumes the run named in the body |
 | `{ "action": "resume", "async": true }` | `/api/runs/{runId}` | Resumes and returns immediately |
+| `{ "action": "callback", "payload": { ... } }` | `/api/runs/{runId}` | Stores the callback on a paused `wait` step and resumes |
 | `{ "action": "start", "input": { ... } }` | `/api/workflows/{workflowId}/runs` | If the workflow has `response`, returns that mapped body |
 
 The sample workflow `resume-gate` fails while the mock gate is closed. Close the gate, start the workflow, open the gate, then resume from the body. Resume reruns only `passGate`.
@@ -1615,6 +2052,11 @@ The engine still keeps the full checkpoint internally so pause and resume can co
 | `serial-and-parallel` | Serial group, multithreaded parallel join, and parallel `forEach` | Built-in mocks |
 | `workflow-parallel` | Top-level steps run together with `mode: parallel` | Built-in mocks |
 | `page-and-poll` | Pagination and poll-until | Built-in mocks |
+| `recover-and-batch` | try/catch, array helpers, chunking, and a delay | Built-in mocks |
+| `wait-for-callback` | Pause on `wait`, then resume from a callback | Built-in mocks |
+| `page-styles` | Page-number, offset, and Link pagination | Built-in mocks |
+| `file-roundtrip` | Write and read a local file | `local-files` |
+| `save-order` | H2 upsert, bulk update, and a transaction | `local-h2` |
 | `nested-notify` | Nested `forEach` and a sub-workflow | Built-in mocks |
 | `compensate-shipment` | Undo a shipment after a later ERP failure | Built-in mocks |
 | `notify-person` | Reusable child workflow | Built-in mocks |
@@ -1633,6 +2075,15 @@ Built-in mock endpoints:
 | GET | `/mock/search?q=` | Array search. `missing` returns `[]`. `all` returns two people. |
 | GET | `/mock/collections?count=` | Object with an `items` array |
 | GET | `/mock/pages?cursor=` | Three pages of items with a `next` cursor |
+| GET | `/mock/page-number?page=` | Two items per page, then an empty page |
+| GET | `/mock/page-offset?offset=&limit=` | Five items, paged by offset |
+| GET | `/mock/page-link?page=` | One item per page, with a `Link` next header |
+| POST | `/mock/form` | Echoes form fields |
+| POST | `/mock/upload` | Accepts a multipart or raw upload |
+| GET | `/mock/download` | Returns a small text file |
+| POST | `/mock/graphql` | Echoes the GraphQL query |
+| POST | `/mock/soap` | Returns a small XML envelope |
+| GET | `/mock/token` | Returns a mock access token |
 | GET | `/mock/jobs/{id}` | Returns `pending`, then `complete` |
 | GET | `/mock/status?value=` | Echoes a status value |
 | GET | `/mock/erp` | Always fails, used by the compensation sample |
@@ -1646,6 +2097,14 @@ Built-in mock endpoints:
 | POST | `/mock/gate/close` | Closes the gate |
 
 The sample MySQL, SQL Server, Snowflake, and Active Directory connections are templates. Set real hosts and passwords, or environment variables, before running those workflows.
+
+```bash
+curl -s http://127.0.0.1:43147/api/workflows/recover-and-batch/runs \
+  -H 'Content-Type: application/json' \
+  -d '{ "action": "start", "input": { "orderId": "1001", "rows": [ { "id": "1", "status": "open", "region": "east", "amount": 10 }, { "id": "2", "status": "closed", "region": "west", "amount": 5 } ], "nested": [ [1, 2], [3] ] } }'
+```
+
+Start `wait-for-callback` with `"async": true`, then POST `{ "action": "callback", "payload": { "ticket": "cb-9" } }` to `/api/runs/<runId>`.
 
 ## API
 
@@ -1663,7 +2122,7 @@ The sample MySQL, SQL Server, Snowflake, and Active Directory connections are te
 | POST | `/api/hooks/{workflowId}` | Start a run from a webhook body. Uses the same `response` mapping |
 | GET | `/api/runs` | Recent runs |
 | GET | `/api/runs/{id}` | Run state, checkpoints, and step output |
-| POST | `/api/runs` | Pause or resume a run from the body |
-| POST | `/api/runs/{id}` | Pause or resume that run from the body |
+| POST | `/api/runs` | Pause, resume, or callback a run from the body |
+| POST | `/api/runs/{id}` | Pause, resume, or callback that run from the body |
 | GET | `/api/audit` | Recent audit events |
 | GET | `/api/audit/runs/{runId}` | Audit events for one run |

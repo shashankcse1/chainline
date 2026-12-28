@@ -740,5 +740,177 @@
         }
       ]
     }
+  },
+  {
+    "id": "recover-and-batch",
+    "name": "Recover and batch",
+    "description": "Catch an ERP failure, reshape rows, and split them into batches.",
+    "definition": {
+      "timeoutMs": 15000,
+      "input": { "required": ["orderId"], "properties": { "orderId": { "type": "string" } } },
+      "resilience": { "maxAttempts": 1 },
+      "steps": [
+        { "id": "pauseBriefly", "type": "delay", "delayMs": 20 },
+        {
+          "id": "guarded",
+          "type": "try",
+          "try": [
+            {
+              "id": "postErp",
+              "type": "rest",
+              "connectionId": "local-mock",
+              "method": "GET",
+              "path": "/mock/erp"
+            }
+          ],
+          "catch": [
+            {
+              "id": "recover",
+              "type": "map",
+              "value": { "status": "recovered", "error": "{{error}}" }
+            }
+          ],
+          "finally": [
+            { "id": "after", "type": "map", "value": { "done": true } }
+          ]
+        },
+        {
+          "id": "picked",
+          "type": "filter",
+          "items": "{{input.rows}}",
+          "where": { "path": "status", "equals": "open" }
+        },
+        { "id": "flat", "type": "flatten", "items": "{{input.nested}}" },
+        { "id": "grouped", "type": "groupBy", "items": "{{steps.picked}}", "by": "region" },
+        { "id": "total", "type": "aggregate", "items": "{{input.rows}}", "op": "sum", "path": "amount" },
+        { "id": "batches", "type": "chunk", "items": "{{steps.picked}}", "size": 2 }
+      ]
+    }
+  },
+  {
+    "id": "wait-for-callback",
+    "name": "Wait for callback",
+    "description": "Pause until an external system posts a callback payload.",
+    "definition": {
+      "steps": [
+        { "id": "hold", "type": "wait" },
+        { "id": "afterWait", "type": "map", "value": { "ticket": "{{steps.hold.callback.ticket}}" } }
+      ]
+    }
+  },
+  {
+    "id": "page-styles",
+    "name": "Page styles",
+    "description": "Collect mock pages with page number, offset, and Link headers.",
+    "definition": {
+      "resilience": { "maxAttempts": 1 },
+      "steps": [
+        {
+          "id": "byPage",
+          "type": "paginate",
+          "style": "page",
+          "connectionId": "local-mock",
+          "method": "GET",
+          "path": "/mock/page-number",
+          "query": { "page": "{{page.number}}" },
+          "items": "body.items",
+          "pageSize": 2,
+          "maxPages": 5
+        },
+        {
+          "id": "byOffset",
+          "type": "paginate",
+          "style": "offset",
+          "connectionId": "local-mock",
+          "method": "GET",
+          "path": "/mock/page-offset",
+          "query": { "offset": "{{page.offset}}", "limit": "{{page.size}}" },
+          "items": "body.items",
+          "pageSize": 2,
+          "maxPages": 5
+        },
+        {
+          "id": "byLink",
+          "type": "paginate",
+          "style": "link",
+          "connectionId": "local-mock",
+          "method": "GET",
+          "path": "/mock/page-link",
+          "items": "body.items",
+          "maxPages": 5
+        }
+      ]
+    }
+  },
+  {
+    "id": "file-roundtrip",
+    "name": "File roundtrip",
+    "description": "Write an order file, then read it back.",
+    "definition": {
+      "input": { "required": ["orderId"], "properties": { "orderId": { "type": "string" } } },
+      "steps": [
+        {
+          "id": "saveFile",
+          "type": "file",
+          "connectionId": "local-files",
+          "operation": "write",
+          "path": "orders/{{input.orderId}}.json",
+          "content": { "orderId": "{{input.orderId}}" }
+        },
+        {
+          "id": "readFile",
+          "type": "file",
+          "connectionId": "local-files",
+          "operation": "read",
+          "path": "orders/{{input.orderId}}.json"
+        }
+      ]
+    }
+  },
+  {
+    "id": "save-order",
+    "name": "Save order",
+    "description": "Create the local H2 table, then upsert and bulk-update inside one transaction.",
+    "definition": {
+      "input": { "required": ["orderId"], "properties": { "orderId": { "type": "string" } } },
+      "steps": [
+        {
+          "id": "ensureTable",
+          "type": "h2",
+          "connectionId": "local-h2",
+          "operation": "execute",
+          "sql": "CREATE TABLE IF NOT EXISTS orders (id VARCHAR(20) PRIMARY KEY, status VARCHAR(20))"
+        },
+        {
+          "id": "saveRows",
+          "type": "transaction",
+          "connectionId": "local-h2",
+          "steps": [
+            {
+              "id": "upsertOrder",
+              "type": "h2",
+              "operation": "table",
+              "table": {
+                "action": "upsert",
+                "name": "orders",
+                "keys": ["id"],
+                "values": { "id": "{{input.orderId}}", "status": "open" }
+              }
+            },
+            {
+              "id": "markPaid",
+              "type": "h2",
+              "operation": "table",
+              "table": {
+                "action": "update",
+                "name": "orders",
+                "keys": ["id"],
+                "values": [ { "id": "{{input.orderId}}", "status": "paid" } ]
+              }
+            }
+          ]
+        }
+      ]
+    }
   }
 ]
