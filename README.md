@@ -33,8 +33,8 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 
 - REST connections with GET, POST, PUT, PATCH, DELETE, HEAD, and OPTIONS
 - REST payloads: JSON, form posts, multipart file upload, and file download
-- REST auth: none, basic, bearer, API key in a header or query string, custom headers, OAuth2 client credentials, mutual TLS, Azure AD, and managed identity
-- GraphQL and SOAP/XML calls on a REST connection. A GraphQL HTTP 200 with an `errors` array fails the step unless `acceptGraphqlErrors` is true
+- REST auth: none, basic, bearer, API key in a header or query string, custom headers, OAuth2 client credentials, OAuth2 refresh token, JWT bearer, mutual TLS, Azure AD, and managed identity
+- GraphQL and SOAP/XML calls on a REST connection. A GraphQL HTTP 200 with an `errors` array fails the step unless `acceptGraphqlErrors` is true. A SOAP HTTP 200 with a `Fault` fails the step unless `acceptSoapFault` is true
 - Database connections for MySQL, SQL Server, Snowflake, and H2, with a JDBC connection pool per saved connection
 - Active Directory connections over JNDI/LDAP, including search, lookup, authenticate, add, modify, delete, and compare
 - File, SFTP, and object-storage connections
@@ -267,7 +267,7 @@ Authentication lives on the **connection**, not on each step. Every step that us
 
 | Kind | Auth |
 | --- | --- |
-| `rest` | `auth.type`: `none`, `basic`, `bearer`, `apiKey`, `custom`, `oauth2ClientCredentials`, `azureAd`, `azureManagedIdentity`. Optional `tls` for mutual TLS. |
+| `rest` | `auth.type`: `none`, `basic`, `bearer`, `apiKey`, `custom`, `oauth2ClientCredentials`, `oauth2RefreshToken`, `jwtBearer`, `azureAd`, `azureManagedIdentity`. Optional `tls` for mutual TLS. |
 | `mysql`, `sqlserver`, `snowflake`, `h2` | `username` and `password`. Snowflake can also use `account`, `warehouse`, `role`, and `privateKey`. H2 can use `jdbcUrl` or `database`. |
 | `ad` | JNDI bind with `bindDn` or `username`, plus `password` |
 | `script` | Local runtime only: `bash` or `powershell` |
@@ -341,6 +341,38 @@ curl -s http://127.0.0.1:43147/api/connections -H 'Content-Type: application/jso
   "scope": "orders.read"
 }
 ```
+
+**OAuth2 refresh token**
+
+```json
+"auth": {
+  "type": "oauth2RefreshToken",
+  "tokenUrl": "https://auth.examplecorp.com/oauth/token",
+  "clientId": "chainline",
+  "clientSecret": "secret",
+  "refreshToken": "${ORDERS_REFRESH_TOKEN}",
+  "scope": "orders.read"
+}
+```
+
+Chainline POSTs `grant_type=refresh_token` and uses the returned `access_token`.
+
+**JWT bearer**
+
+```json
+"auth": {
+  "type": "jwtBearer",
+  "tokenUrl": "https://auth.examplecorp.com/oauth/token",
+  "issuer": "chainline",
+  "subject": "chainline",
+  "audience": "https://auth.examplecorp.com/oauth/token",
+  "algorithm": "HS256",
+  "signingKey": "${ORDERS_JWT_SIGNING_KEY}",
+  "scope": "orders.read"
+}
+```
+
+Chainline signs a JWT and POSTs `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`. `HS256` uses `signingKey` or `clientSecret`. `RS256` uses `privateKey`.
 
 **Azure AD client credentials**
 
@@ -833,7 +865,7 @@ A GraphQL step uses a REST connection. Chainline POSTs `{ "query", "variables" }
 }
 ```
 
-A SOAP step POSTs XML and parses the XML response:
+A SOAP step POSTs XML and parses the XML response. If the HTTP 200 body contains a SOAP `Fault`, the step fails with `SOAP Fault`. Set `"acceptSoapFault": true` to keep that response as a successful step.
 
 ```json
 {
@@ -2124,6 +2156,9 @@ Built-in mock endpoints:
 | GET | `/mock/download` | Returns a small text file |
 | POST | `/mock/graphql` | Echoes the GraphQL query |
 | POST | `/mock/soap` | Returns a small XML envelope |
+| POST | `/mock/soap-fault` | Returns a SOAP Fault in HTTP 200 |
+| POST | `/mock/token` | Returns an access token for refresh-token or JWT bearer grants |
+| GET | `/mock/secure` | Requires `Authorization: Bearer ...` |
 | GET | `/mock/token` | Returns a mock access token |
 | GET | `/mock/jobs/{id}` | Returns `pending`, then `complete` |
 | GET | `/mock/status?value=` | Echoes a status value |

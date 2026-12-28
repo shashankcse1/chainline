@@ -228,12 +228,45 @@ public class MockController {
         return "<Envelope><Body><Result>ok</Result></Body></Envelope>";
     }
 
+    @PostMapping(value = "/soap-fault", produces = MediaType.TEXT_XML_VALUE)
+    public String soapFault(@RequestBody(required = false) String body) {
+        return "<Envelope><Body><Fault><faultcode>Server</faultcode><faultstring>order missing</faultstring></Fault></Body></Envelope>";
+    }
+
     @GetMapping("/token")
     public ObjectNode token() {
         ObjectNode body = JsonNodeFactory.instance.objectNode();
         body.put("access_token", "mock-token");
         body.put("expires_in", 300);
         return body;
+    }
+
+    @PostMapping(value = "/token", consumes = MediaType.APPLICATION_FORM_URLENCODED_VALUE)
+    public ObjectNode tokenGrant(
+            @RequestParam(required = false) String grant_type,
+            @RequestParam(required = false) String refresh_token,
+            @RequestParam(required = false) String assertion) {
+        ObjectNode body = JsonNodeFactory.instance.objectNode();
+        if ("refresh_token".equals(grant_type) && "refresh-1".equals(refresh_token)) {
+            body.put("access_token", "refresh-access");
+        } else if ("urn:ietf:params:oauth:grant-type:jwt-bearer".equals(grant_type) && assertion != null && assertion.contains(".")) {
+            body.put("access_token", "jwt-access");
+        } else {
+            body.put("access_token", "mock-token");
+        }
+        body.put("expires_in", 300);
+        return body;
+    }
+
+    @GetMapping("/secure")
+    public ResponseEntity<ObjectNode> secure(@org.springframework.web.bind.annotation.RequestHeader(value = "Authorization", required = false) String authorization) {
+        ObjectNode body = JsonNodeFactory.instance.objectNode();
+        if (authorization == null || !authorization.startsWith("Bearer ")) {
+            body.put("error", "missing bearer");
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(body);
+        }
+        body.put("access", authorization.substring("Bearer ".length()));
+        return ResponseEntity.ok(body);
     }
 
     @GetMapping("/page-number")

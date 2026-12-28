@@ -146,6 +146,11 @@ public class RestConnector {
                     && hasGraphqlErrors(output.path("body"))) {
                 return StepResult.fail("GraphQL errors", output);
             }
+            if ("soap".equalsIgnoreCase(step.path("type").asText())
+                    && !step.path("acceptSoapFault").asBoolean(false)
+                    && XmlSupport.hasFault(output.path("raw").asText(null), output.path("body"))) {
+                return StepResult.fail("SOAP Fault", output);
+            }
             return StepResult.ok(output);
         } catch (Exception ex) {
             return StepResult.fail(ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage(), null);
@@ -183,8 +188,12 @@ public class RestConnector {
                 }
             }
             case "custom" -> stringMap(auth.get("headers")).forEach(headers::put);
-            case "oauth2ClientCredentials" -> headers.put("Authorization", "Bearer " + oauthToken(auth));
-            case "azuread", "azureAd", "azure" -> headers.put("Authorization", "Bearer " + oauthToken(azureAuth(auth)));
+            case "oauth2ClientCredentials" -> headers.put("Authorization", "Bearer " + oauthToken(auth, "client_credentials"));
+            case "oauth2RefreshToken", "refreshToken", "refresh_token" ->
+                    headers.put("Authorization", "Bearer " + oauthToken(auth, "refresh_token"));
+            case "jwtBearer", "oauth2JwtBearer", "jwt" ->
+                    headers.put("Authorization", "Bearer " + jwtBearerToken(auth));
+            case "azuread", "azureAd", "azure" -> headers.put("Authorization", "Bearer " + oauthToken(azureAuth(auth), "client_credentials"));
             case "azuremanagedidentity", "azureManagedIdentity", "managedidentity" ->
                     headers.put("Authorization", "Bearer " + managedIdentityToken(auth));
             default -> throw new IllegalArgumentException("Unsupported REST auth type: " + type);
@@ -315,18 +324,60 @@ public class RestConnector {
         return body.toString().getBytes(StandardCharsets.UTF_8);
     }
 
-    private String oauthToken(JsonNode auth) throws Exception {
-        String cacheKey = auth.path("tokenUrl").asText() + "|" + auth.path("clientId").asText();
+    private String oauthToken(JsonNode auth, String grantType) throws Exception {
+        String cacheKey = grantType + "|" + auth.path("tokenUrl").asText() + "|" + auth.path("clientId").asText()
+                + "|" + auth.path("refreshToken").asText("");
         CachedToken cached = tokens.get(cacheKey);
         if (cached != null && cached.expiresAt > System.currentTimeMillis() + 5_000) {
             return cached.token;
         }
-        String form = "grant_type=client_credentials"
+        String form = "grant_type=" + enc(grantType)
                 + "&client_id=" + enc(auth.path("clientId").asText(""))
                 + "&client_secret=" + enc(auth.path("clientSecret").asText(""));
+        if ("refresh_token".equals(grantType)) {
+            String refreshToken = auth.path("refreshToken").asText("");
+            if (refreshToken.isBlank()) {
+                throw new IllegalArgumentException("OAuth refresh token auth requires refreshToken");
+            }
+            form += "&refresh_token=" + enc(refreshToken);
+        }
         if (auth.hasNonNull("scope")) {
             form += "&scope=" + enc(auth.path("scope").asText());
         }
+        return requestToken(auth, cacheKey, form);
+    }
+
+    private String jwtBearerToken(JsonNode auth) throws Exception {
+        String cacheKey = "jwt|" + auth.path("tokenUrl").asText() + "|" + auth.path("issuer").asText(auth.path("clientId").asText(""))
+                + "|" + auth.path("subject").asText("");
+        CachedToken cached = tokens.get(cacheKey);
+        if (cached != null && cached.expiresAt > System.currentTimeMillis() + 5_000) {
+            return cached.token;
+        }
+        String issuer = auth.path("issuer").asText(auth.path("clientId").asText("chainline"));
+        String subject = auth.path("subject").asText(issuer);
+        String audience = auth.path("audience").asText(auth.path("tokenUrl").asText(""));
+        String assertion = JwtSigner.sign(
+                mapper,
+                auth.path("algorithm").asText("HS256"),
+                issuer,
+                subject,
+                audience,
+                auth.path("expiresIn").asLong(300),
+                auth.path("signingKey").asText(auth.path("clientSecret").asText("")),
+                auth.path("privateKey").asText(""));
+        String form = "grant_type=" + enc("urn:ietf:params:oauth:grant-type:jwt-bearer")
+                + "&assertion=" + enc(assertion);
+        if (auth.hasNonNull("clientId")) {
+            form += "&client_id=" + enc(auth.path("clientId").asText());
+        }
+        if (auth.hasNonNull("scope")) {
+            form += "&scope=" + enc(auth.path("scope").asText());
+        }
+        return requestToken(auth, cacheKey, form);
+    }
+
+    private String requestToken(JsonNode auth, String cacheKey, String form) throws Exception {
         HttpRequest request = HttpRequest.newBuilder(URI.create(required(auth, "tokenUrl")))
                 .timeout(Duration.ofMillis(properties.getDefaultTimeoutMs()))
                 .header("Content-Type", "application/x-www-form-urlencoded")

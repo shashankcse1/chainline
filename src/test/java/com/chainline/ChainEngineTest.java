@@ -1461,6 +1461,115 @@ class ChainEngineTest {
         assertFalse(auditText.contains("super-secret-token"));
     }
 
+    @Test
+    void failsSoapFaultAndSupportsRefreshTokenAndJwtBearer() throws Exception {
+        post("/api/connections", """
+                {
+                  "id": "auth-mock",
+                  "name": "Auth mock",
+                  "kind": "rest",
+                  "config": { "baseUrl": "http://127.0.0.1:%d", "auth": { "type": "none" } }
+                }
+                """.formatted(port));
+        post("/api/connections", """
+                {
+                  "id": "refresh-mock",
+                  "name": "Refresh mock",
+                  "kind": "rest",
+                  "config": {
+                    "baseUrl": "http://127.0.0.1:%d",
+                    "auth": {
+                      "type": "oauth2RefreshToken",
+                      "tokenUrl": "http://127.0.0.1:%d/mock/token",
+                      "clientId": "chainline",
+                      "clientSecret": "secret",
+                      "refreshToken": "refresh-1"
+                    }
+                  }
+                }
+                """.formatted(port, port));
+        post("/api/connections", """
+                {
+                  "id": "jwt-mock",
+                  "name": "JWT mock",
+                  "kind": "rest",
+                  "config": {
+                    "baseUrl": "http://127.0.0.1:%d",
+                    "auth": {
+                      "type": "jwtBearer",
+                      "tokenUrl": "http://127.0.0.1:%d/mock/token",
+                      "issuer": "chainline",
+                      "subject": "chainline",
+                      "audience": "http://127.0.0.1:%d/mock/token",
+                      "algorithm": "HS256",
+                      "signingKey": "jwt-secret"
+                    }
+                  }
+                }
+                """.formatted(port, port, port));
+        post("/api/workflows", """
+                {
+                  "id": "soap-fault-chain",
+                  "definition": {
+                    "resilience": { "maxAttempts": 1 },
+                    "steps": [
+                      {
+                        "id": "soapCall",
+                        "type": "soap",
+                        "connectionId": "auth-mock",
+                        "path": "/mock/soap-fault",
+                        "body": "<Envelope/>"
+                      }
+                    ]
+                  }
+                }
+                """);
+        post("/api/workflows", """
+                {
+                  "id": "refresh-auth-chain",
+                  "definition": {
+                    "steps": [
+                      {
+                        "id": "secure",
+                        "type": "rest",
+                        "connectionId": "refresh-mock",
+                        "method": "GET",
+                        "path": "/mock/secure"
+                      }
+                    ]
+                  }
+                }
+                """);
+        post("/api/workflows", """
+                {
+                  "id": "jwt-auth-chain",
+                  "definition": {
+                    "steps": [
+                      {
+                        "id": "secure",
+                        "type": "rest",
+                        "connectionId": "jwt-mock",
+                        "method": "GET",
+                        "path": "/mock/secure"
+                      }
+                    ]
+                  }
+                }
+                """);
+
+        JsonNode soapFailed = post("/api/workflows/soap-fault-chain/runs", "{ \"action\": \"start\", \"input\": {} }");
+        assertEquals("failed", soapFailed.path("status").asText());
+        assertEquals("SOAP Fault", soapFailed.path("error").asText());
+
+        JsonNode refreshed = post("/api/workflows/refresh-auth-chain/runs", "{ \"action\": \"start\", \"input\": {} }");
+        assertEquals("succeeded", refreshed.path("status").asText(), refreshed.toString());
+        assertEquals("refresh-access", refreshed.path("context").path("steps").path("secure").path("body").path("access").asText());
+
+        JsonNode jwt = post("/api/workflows/jwt-auth-chain/runs", "{ \"action\": \"start\", \"input\": {} }");
+        assertEquals("succeeded", jwt.path("status").asText(), jwt.toString());
+        assertEquals("jwt-access", jwt.path("context").path("steps").path("secure").path("body").path("access").asText());
+    }
+
     private JsonNode waitForStatus(String runId, String status) throws Exception {
         for (int i = 0; i < 60; i++) {
             JsonNode run = mapper.readTree(rest.getForObject("/api/runs/" + runId, String.class));

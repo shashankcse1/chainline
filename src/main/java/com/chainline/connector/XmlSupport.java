@@ -23,6 +23,45 @@ public final class XmlSupport {
         return trimmed.startsWith("<") && trimmed.endsWith(">");
     }
 
+    public static boolean hasFault(String raw, JsonNode parsed) {
+        if (raw != null) {
+            String compact = raw.replaceAll("\\s+", "");
+            if (compact.matches("(?s).*</?([A-Za-z0-9_]+:)?Fault[\\s>/].*")
+                    || compact.contains(":Fault>")
+                    || compact.contains("<Fault>")
+                    || compact.contains("<Fault/>")) {
+                return true;
+            }
+        }
+        return containsFault(parsed);
+    }
+
+    private static boolean containsFault(JsonNode node) {
+        if (node == null || node.isNull() || node.isMissingNode()) {
+            return false;
+        }
+        if (node.isObject()) {
+            var fields = node.fields();
+            while (fields.hasNext()) {
+                var entry = fields.next();
+                String name = entry.getKey();
+                if ("Fault".equals(name) || name.endsWith(":Fault")) {
+                    return true;
+                }
+                if (containsFault(entry.getValue())) {
+                    return true;
+                }
+            }
+        } else if (node.isArray()) {
+            for (JsonNode child : node) {
+                if (containsFault(child)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public static JsonNode parse(ObjectMapper mapper, String body) {
         try {
             DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();

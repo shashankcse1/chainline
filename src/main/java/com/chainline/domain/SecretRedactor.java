@@ -28,7 +28,8 @@ public class SecretRedactor {
             "unicodepwd",
             "keystorepassword",
             "truststorepassword",
-            "passphrase");
+            "passphrase",
+            "signingkey");
     private static final Set<String> SENSITIVE_HEADERS = Set.of(
             "authorization",
             "proxyauthorization",
