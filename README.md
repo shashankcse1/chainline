@@ -41,12 +41,12 @@ Edit the files in `config/`, or call the API. Secrets in connection configs are 
 
 Chaining is the ordered `steps` list on a workflow. Each step is one call. The run starts with the JSON you POST as `input`. After a step succeeds, its result is stored under `steps.<stepId>`, and later steps read those values with `{{...}}` templates.
 
-Start a run like this:
+Start a run like this. `action` belongs in the body:
 
 ```bash
 curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
   -H 'Content-Type: application/json' \
-  -d '{ "input": { "orderId": "1001" } }'
+  -d '{ "action": "start", "input": { "orderId": "1001" } }'
 ```
 
 That `input` object is available to every step as `{{input.orderId}}`.
@@ -277,13 +277,42 @@ Script step: `scriptId` and `args`. The script receives JSON on stdin:
 }
 ```
 
-### Resume a failed run
+### Pause and resume
 
-If a run fails, inspect it and resume. Resume skips steps that already succeeded.
+Pause and resume are request-body actions. A paused or failed run keeps its checkpoint. Resume skips steps that already succeeded and continues from the paused or failed step.
+
+Start asynchronously if you want to pause a run that is still executing:
 
 ```bash
-curl -s http://127.0.0.1:43147/api/runs/<runId>
-curl -s -X POST http://127.0.0.1:43147/api/runs/<runId>/resume
+curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
+  -H 'Content-Type: application/json' \
+  -d '{ "action": "start", "async": true, "input": { "orderId": "1001" } }'
+```
+
+Pause after the current step finishes:
+
+```bash
+curl -s http://127.0.0.1:43147/api/runs/<runId> \
+  -H 'Content-Type: application/json' \
+  -d '{ "action": "pause" }'
+```
+
+Resume a paused or failed run:
+
+```bash
+curl -s http://127.0.0.1:43147/api/runs/<runId> \
+  -H 'Content-Type: application/json' \
+  -d '{ "action": "resume" }'
+```
+
+The same actions can be sent to `POST /api/runs` or `POST /api/workflows/<workflowId>/runs` with `runId` in the body:
+
+```json
+{ "action": "pause", "runId": "<runId>" }
+```
+
+```json
+{ "action": "resume", "runId": "<runId>" }
 ```
 
 The sample MySQL, SQL Server, and Snowflake connections are templates. Set real hosts and passwords before running those workflows. The fulfillment, retry, and resume samples use the built-in mock REST endpoints and a local bash script.
@@ -300,9 +329,10 @@ The sample MySQL, SQL Server, and Snowflake connections are templates. Set real 
 | GET/PUT/DELETE | `/api/scripts/{id}` | Read, update, or delete a script |
 | GET/POST | `/api/workflows` | List or create workflows |
 | GET/PUT/DELETE | `/api/workflows/{id}` | Read, update, or delete a workflow |
-| POST | `/api/workflows/{id}/runs` | Start a run |
+| POST | `/api/workflows/{id}/runs` | Start, pause, or resume a run from the body |
 | GET | `/api/runs` | Recent runs |
 | GET | `/api/runs/{id}` | Run state, checkpoints, and step output |
-| POST | `/api/runs/{id}/resume` | Resume a failed run from the failed step |
+| POST | `/api/runs` | Pause or resume a run from the body |
+| POST | `/api/runs/{id}` | Pause or resume that run from the body |
 | GET | `/api/audit` | Recent audit events |
 | GET | `/api/audit/runs/{runId}` | Audit events for one run |

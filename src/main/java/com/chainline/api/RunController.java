@@ -1,11 +1,14 @@
 package com.chainline.api;
 
 import com.chainline.engine.ChainEngine;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.List;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -28,8 +31,17 @@ public class RunController {
         return engine.getRun(id);
     }
 
-    @PostMapping("/{id}/resume")
-    public ObjectNode resume(@PathVariable String id) {
-        return engine.resume(id);
+    @PostMapping
+    public ObjectNode control(@RequestBody JsonNode body) {
+        return engine.control(body == null ? JsonNodeFactory.instance.objectNode() : body);
+    }
+
+    @PostMapping("/{id}")
+    public ObjectNode controlRun(@PathVariable String id, @RequestBody(required = false) JsonNode body) {
+        ObjectNode request = body instanceof ObjectNode object
+                ? object.deepCopy()
+                : JsonNodeFactory.instance.objectNode();
+        request.put("runId", id);
+        return engine.control(request);
     }
 }

@@ -35,6 +35,8 @@ public class RunEntity {
     @Lob
     private String error;
 
+    private Boolean pauseRequested = false;
+
     @Column(nullable = false)
     private Instant startedAt;
 
@@ -118,6 +120,14 @@ public class RunEntity {
 
     public void setError(String error) {
         this.error = error;
+    }
+
+    public boolean isPauseRequested() {
+        return Boolean.TRUE.equals(pauseRequested);
+    }
+
+    public void setPauseRequested(boolean pauseRequested) {
+        this.pauseRequested = pauseRequested;
     }
 
     public Instant getStartedAt() {

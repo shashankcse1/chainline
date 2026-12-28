@@ -93,10 +93,76 @@ class ChainEngineTest {
         assertEquals("1001", failed.path("context").path("steps").path("build").path("output").path("orderId").asText());
 
         post("/mock/gate/open", "{}");
-        JsonNode resumed = post("/api/runs/" + failed.path("id").asText() + "/resume", "{}");
+        JsonNode resumed = post("/api/runs/" + failed.path("id").asText(), "{ \"action\": \"resume\" }");
         assertEquals("succeeded", resumed.path("status").asText());
         assertEquals("open", resumed.path("context").path("steps").path("gate").path("body").path("status").asText());
         assertTrue(resumed.path("steps").size() >= 3);
+    }
+
+    @Test
+    void pausesAndResumesFromRequestBody() throws Exception {
+        post("/api/connections", """
+                {
+                  "id": "pause-mock",
+                  "name": "Pause mock",
+                  "kind": "rest",
+                  "config": { "baseUrl": "http://127.0.0.1:%d", "auth": { "type": "none" } }
+                }
+                """.formatted(port));
+        post("/api/workflows", """
+                {
+                  "id": "pause-chain",
+                  "name": "Pause chain",
+                  "definition": {
+                    "resilience": { "maxAttempts": 1, "backoffMs": 10 },
+                    "steps": [
+                      {
+                        "id": "slow",
+                        "type": "rest",
+                        "connectionId": "pause-mock",
+                        "method": "GET",
+                        "path": "/mock/slow"
+                      },
+                      {
+                        "id": "fetchOrder",
+                        "type": "rest",
+                        "connectionId": "pause-mock",
+                        "method": "GET",
+                        "path": "/mock/orders/{{input.orderId}}"
+                      }
+                    ]
+                  }
+                }
+                """);
+
+        JsonNode started = post("/api/workflows/pause-chain/runs", """
+                { "action": "start", "async": true, "input": { "orderId": "1001" } }
+                """);
+        assertEquals("running", started.path("status").asText());
+
+        JsonNode pauseAck = post("/api/runs/" + started.path("id").asText(), "{ \"action\": \"pause\" }");
+        assertTrue(pauseAck.path("pauseRequested").asBoolean() || "paused".equals(pauseAck.path("status").asText()));
+
+        JsonNode paused = waitForStatus(started.path("id").asText(), "paused");
+        assertEquals("fetchOrder", paused.path("currentStepId").asText());
+        assertEquals("succeeded", paused.path("steps").get(0).path("status").asText());
+
+        JsonNode resumed = post("/api/runs", """
+                { "action": "resume", "runId": "%s" }
+                """.formatted(started.path("id").asText()));
+        assertEquals("succeeded", resumed.path("status").asText());
+        assertEquals("1001", resumed.path("context").path("steps").path("fetchOrder").path("body").path("id").asText());
+    }
+
+    private JsonNode waitForStatus(String runId, String status) throws Exception {
+        for (int i = 0; i < 40; i++) {
+            JsonNode run = mapper.readTree(rest.getForObject("/api/runs/" + runId, String.class));
+            if (status.equals(run.path("status").asText())) {
+                return run;
+            }
+            Thread.sleep(100);
+        }
+        throw new AssertionError("Run " + runId + " did not reach status " + status);
     }
 
     private JsonNode post(String path, String body) throws Exception {

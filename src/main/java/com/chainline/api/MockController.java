@@ -78,6 +78,14 @@ public class MockController {
         return Map.of("reset", key);
     }
 
+    @GetMapping("/slow")
+    public ObjectNode slow() throws InterruptedException {
+        Thread.sleep(1200);
+        ObjectNode body = JsonNodeFactory.instance.objectNode();
+        body.put("status", "done");
+        return body;
+    }
+
     @GetMapping("/gate")
     public ResponseEntity<ObjectNode> gate() {
         ObjectNode body = JsonNodeFactory.instance.objectNode();

@@ -22,8 +22,10 @@ import java.time.Instant;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class ChainEngine {
@@ -39,6 +41,8 @@ public class ChainEngine {
     private final CircuitBreaker circuitBreaker;
     private final AuditService audit;
     private final ChainlineProperties properties;
+    private final ExecutorService executor = Executors.newCachedThreadPool();
+    private final Set<String> activeRuns = ConcurrentHashMap.newKeySet();
 
     public ChainEngine(
             CatalogService catalog,
@@ -65,7 +69,34 @@ public class ChainEngine {
         this.properties = properties;
     }
 
-    @Transactional
+    public ObjectNode handleWorkflowRun(String workflowId, JsonNode request) {
+        String action = request.path("action").asText("start").toLowerCase(Locale.ROOT);
+        return switch (action) {
+            case "start" -> start(workflowId, request);
+            case "pause", "resume" -> {
+                String runId = request.path("runId").asText(null);
+                if (runId == null || runId.isBlank()) {
+                    throw new ApiException(400, "runId is required in the body for " + action);
+                }
+                yield control(request);
+            }
+            default -> throw new ApiException(400, "action must be start, pause, or resume");
+        };
+    }
+
+    public ObjectNode control(JsonNode request) {
+        String action = request.path("action").asText("").toLowerCase(Locale.ROOT);
+        String runId = request.path("runId").asText(null);
+        if (runId == null || runId.isBlank()) {
+            throw new ApiException(400, "runId is required in the body");
+        }
+        return switch (action) {
+            case "pause" -> pause(runId);
+            case "resume" -> resume(runId, request);
+            default -> throw new ApiException(400, "action must be pause or resume");
+        };
+    }
+
     public ObjectNode start(String workflowId, JsonNode request) {
         WorkflowEntity workflow = catalog.requireWorkflow(workflowId);
         if (!workflow.isEnabled()) {
@@ -86,29 +117,76 @@ public class ChainEngine {
         run.setInputJson(jsons.write(input));
         run.setContextJson(jsons.write(Map.of("input", input, "steps", Map.of())));
         run.setAttempt(1);
+        run.setPauseRequested(false);
         run.setIdempotencyKey(idempotencyKey == null || idempotencyKey.isBlank() ? null : idempotencyKey);
         run.setStartedAt(Instant.now());
         runs.save(run);
         audit.record("run.start", "run", run.getId(), run.getId(), Map.of("workflowId", workflowId));
-        execute(run, workflow, false);
-        return toRunView(runs.findById(run.getId()).orElse(run));
+        return launch(run, workflow, false, request.path("async").asBoolean(false));
     }
 
-    @Transactional
-    public ObjectNode resume(String runId) {
-        RunEntity run = runs.findById(runId).orElseThrow(() -> new ApiException(404, "Run not found: " + runId));
-        if (!"failed".equals(run.getStatus())) {
-            throw new ApiException(409, "Only failed runs can be resumed");
+    public ObjectNode pause(String runId) {
+        RunEntity run = requireRun(runId);
+        if ("succeeded".equals(run.getStatus()) || "paused".equals(run.getStatus())) {
+            throw new ApiException(409, "Run cannot be paused from status " + run.getStatus());
+        }
+        if ("failed".equals(run.getStatus())) {
+            throw new ApiException(409, "Failed runs stay checkpointed; resume them from the body");
+        }
+        run.setPauseRequested(true);
+        if (!activeRuns.contains(runId)) {
+            run.setStatus("paused");
+            run.setFinishedAt(null);
+        }
+        runs.save(run);
+        audit.record("run.pause", "run", run.getId(), run.getId(), Map.of("currentStepId", String.valueOf(run.getCurrentStepId())));
+        return toRunView(requireRun(runId));
+    }
+
+    public ObjectNode resume(String runId, JsonNode request) {
+        RunEntity run = requireRun(runId);
+        if (!"failed".equals(run.getStatus()) && !"paused".equals(run.getStatus())) {
+            throw new ApiException(409, "Only failed or paused runs can be resumed");
+        }
+        if (activeRuns.contains(runId)) {
+            throw new ApiException(409, "Run is still stopping; retry resume after it pauses");
         }
         WorkflowEntity workflow = catalog.requireWorkflow(run.getWorkflowId());
         run.setStatus("running");
+        run.setPauseRequested(false);
         run.setAttempt(run.getAttempt() + 1);
         run.setError(null);
         run.setFinishedAt(null);
         runs.save(run);
-        audit.record("run.resume", "run", run.getId(), run.getId(), Map.of("failedStepId", String.valueOf(run.getFailedStepId())));
-        execute(run, workflow, true);
-        return toRunView(runs.findById(run.getId()).orElse(run));
+        audit.record("run.resume", "run", run.getId(), run.getId(), Map.of(
+                "failedStepId", String.valueOf(run.getFailedStepId()),
+                "currentStepId", String.valueOf(run.getCurrentStepId())));
+        boolean async = request != null && request.path("async").asBoolean(false);
+        return launch(run, workflow, true, async);
+    }
+
+    private ObjectNode launch(RunEntity run, WorkflowEntity workflow, boolean resume, boolean async) {
+        if (async) {
+            executor.submit(() -> executeSafely(run.getId(), workflow.getId(), resume));
+            return toRunView(requireRun(run.getId()));
+        }
+        executeSafely(run.getId(), workflow.getId(), resume);
+        return toRunView(requireRun(run.getId()));
+    }
+
+    private void executeSafely(String runId, String workflowId, boolean resume) {
+        if (!activeRuns.add(runId)) {
+            return;
+        }
+        try {
+            execute(requireRun(runId), catalog.requireWorkflow(workflowId), resume);
+        } finally {
+            activeRuns.remove(runId);
+        }
+    }
+
+    private RunEntity requireRun(String runId) {
+        return runs.findById(runId).orElseThrow(() -> new ApiException(404, "Run not found: " + runId));
     }
 
     public ObjectNode getRun(String runId) {
@@ -149,8 +227,14 @@ public class ChainEngine {
                 continue;
             }
 
+            run = requireRun(run.getId());
+            if (run.isPauseRequested()) {
+                pauseRun(run, stepId, context);
+                return;
+            }
+
             run.setCurrentStepId(stepId);
-            runs.save(run);
+            saveRun(run);
 
             JsonNode resolvedStep = templates.resolve(step, context);
             if (!conditionPasses(resolvedStep.path("when"), context)) {
@@ -183,7 +267,7 @@ public class ChainEngine {
                         context.set("steps", stepOutputs);
                         run.setContextJson(jsons.write(context));
                         run.setFailedStepId(null);
-                        runs.save(run);
+                        saveRun(run);
                         audit.record("step.succeed", "step", stepId, run.getId(), Map.of("attempt", attempt));
                         break;
                     }
@@ -214,7 +298,7 @@ public class ChainEngine {
                     stepOutputs.set(stepId, last.output() == null ? jsons.mapper().nullNode() : last.output());
                     context.set("steps", stepOutputs);
                     run.setContextJson(jsons.write(context));
-                    runs.save(run);
+                    saveRun(run);
                     audit.record("step.continue", "step", stepId, run.getId(), Map.of("error", String.valueOf(last.error())));
                     continue;
                 }
@@ -228,7 +312,7 @@ public class ChainEngine {
         run.setFailedStepId(null);
         run.setFinishedAt(Instant.now());
         run.setContextJson(jsons.write(context));
-        runs.save(run);
+        saveRun(run);
         audit.record("run.succeed", "run", run.getId(), run.getId(), Map.of());
     }
 
@@ -329,12 +413,28 @@ public class ChainEngine {
         runSteps.save(entity);
     }
 
+    private void pauseRun(RunEntity run, String stepId, ObjectNode context) {
+        run.setStatus("paused");
+        run.setPauseRequested(false);
+        run.setCurrentStepId(stepId);
+        run.setContextJson(jsons.write(context));
+        run.setFinishedAt(null);
+        runs.save(run);
+        audit.record("run.paused", "run", run.getId(), run.getId(), Map.of("stepId", String.valueOf(stepId)));
+    }
+
+    private void saveRun(RunEntity run) {
+        RunEntity latest = runs.findById(run.getId()).orElse(run);
+        run.setPauseRequested(latest.isPauseRequested());
+        runs.save(run);
+    }
+
     private void failRun(RunEntity run, String stepId, String error) {
         run.setStatus("failed");
         run.setFailedStepId(stepId);
         run.setError(error);
         run.setFinishedAt(Instant.now());
-        runs.save(run);
+        saveRun(run);
         audit.record("run.fail", "run", run.getId(), run.getId(), Map.of("stepId", String.valueOf(stepId), "error", String.valueOf(error)));
     }
 
@@ -348,6 +448,7 @@ public class ChainEngine {
         view.put("currentStepId", run.getCurrentStepId());
         view.put("failedStepId", run.getFailedStepId());
         view.put("attempt", run.getAttempt());
+        view.put("pauseRequested", run.isPauseRequested());
         view.put("idempotencyKey", run.getIdempotencyKey());
         view.put("error", run.getError());
         view.put("startedAt", run.getStartedAt() == null ? null : run.getStartedAt().toString());

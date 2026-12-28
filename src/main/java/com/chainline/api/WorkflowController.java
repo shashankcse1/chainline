@@ -60,6 +60,6 @@ public class WorkflowController {
 
     @PostMapping("/{id}/runs")
     public ObjectNode run(@PathVariable String id, @RequestBody(required = false) JsonNode body) {
-        return engine.start(id, body == null ? com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode() : body);
+        return engine.handleWorkflowRun(id, body == null ? com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode() : body);
     }
 }
