@@ -11,6 +11,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 @RestController
@@ -23,8 +24,10 @@ public class RunController {
     }
 
     @GetMapping
-    public List<ObjectNode> list() {
-        return engine.listRuns();
+    public List<ObjectNode> list(
+            @RequestParam(required = false) String workflowId,
+            @RequestParam(required = false) String status) {
+        return engine.listRuns(workflowId, status);
     }
 
     @GetMapping("/{id}")

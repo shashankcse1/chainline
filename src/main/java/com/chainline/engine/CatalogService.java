@@ -48,6 +48,7 @@ public class CatalogService {
     private final FileConnector fileConnector;
     private final SftpConnector sftpConnector;
     private final StorageConnector storageConnector;
+    private final WorkflowValidator validator;
 
     public CatalogService(
             ConnectionRepository connections,
@@ -62,7 +63,8 @@ public class CatalogService {
             EnvSecrets envSecrets,
             FileConnector fileConnector,
             SftpConnector sftpConnector,
-            StorageConnector storageConnector) {
+            StorageConnector storageConnector,
+            WorkflowValidator validator) {
         this.connections = connections;
         this.scripts = scripts;
         this.workflows = workflows;
@@ -76,6 +78,7 @@ public class CatalogService {
         this.fileConnector = fileConnector;
         this.sftpConnector = sftpConnector;
         this.storageConnector = storageConnector;
+        this.validator = validator;
     }
 
     public List<ObjectNode> listConnections() {
@@ -228,9 +231,7 @@ public class CatalogService {
             throw new ApiException(409, "Workflow already exists: " + id);
         }
         JsonNode definition = body.has("definition") ? body.get("definition") : body;
-        if (!definition.has("steps") || !definition.get("steps").isArray() || definition.get("steps").isEmpty()) {
-            throw new ApiException(400, "workflow definition requires a non-empty steps array");
-        }
+        validator.requireValid(definition, false);
         Instant now = Instant.now();
         if (entity == null) {
             entity = new WorkflowEntity();

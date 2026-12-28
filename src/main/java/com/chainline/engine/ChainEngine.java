@@ -64,6 +64,8 @@ public class ChainEngine {
     private final ChainlineProperties properties;
     private final EnvSecrets envSecrets;
     private final WebhookAuth webhookAuth;
+    private final WorkflowValidator validator;
+    private final DryRunService dryRuns;
     private final ExecutorService executor;
     private final Semaphore workers;
     private final Set<String> activeRuns = ConcurrentHashMap.newKeySet();
@@ -89,7 +91,9 @@ public class ChainEngine {
             SecretRedactor redactor,
             ChainlineProperties properties,
             EnvSecrets envSecrets,
-            WebhookAuth webhookAuth) {
+            WebhookAuth webhookAuth,
+            WorkflowValidator validator,
+            DryRunService dryRuns) {
         this.catalog = catalog;
         this.runs = runs;
         this.runSteps = runSteps;
@@ -108,6 +112,8 @@ public class ChainEngine {
         this.properties = properties;
         this.envSecrets = envSecrets;
         this.webhookAuth = webhookAuth;
+        this.validator = validator;
+        this.dryRuns = dryRuns;
         this.executor = Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("chainline-", 0).factory());
         this.workers = new Semaphore(Math.max(1, properties.getThreadPoolSize()));
     }
@@ -123,6 +129,9 @@ public class ChainEngine {
 
     public WorkflowResponse handleWorkflowRunResponse(String workflowId, JsonNode request) {
         String action = request.path("action").asText("start").toLowerCase(Locale.ROOT);
+        if ("start".equals(action) && request.path("dryRun").asBoolean(false)) {
+            return WorkflowResponse.runView(dryRuns.dryRun(workflowId, request));
+        }
         ObjectNode runView = switch (action) {
             case "start" -> start(workflowId, request);
             case "pause", "resume", "cancel" -> {
@@ -218,10 +227,12 @@ public class ChainEngine {
                 return toRunView(existing.get());
             }
         }
+        JsonNode definition = jsons.read(workflow.getDefinitionJson());
+        validator.requireValid(definition, true);
         JsonNode input = request.has("input") ? request.get("input") : jsons.mapper().createObjectNode();
-        String invalid = InputValidator.validate(jsons.read(workflow.getDefinitionJson()).path("input"), input);
+        String invalid = InputValidator.validate(definition.path("input"), input);
         if (invalid != null) {
-            throw new ApiException(400, invalid);
+            throw new ApiException(400, "INPUT_INVALID", invalid, false, null);
         }
         RunEntity run = new RunEntity();
         run.setId(Ids.next("run"));
@@ -343,7 +354,23 @@ public class ChainEngine {
     }
 
     public java.util.List<ObjectNode> listRuns() {
-        return runs.findTop100ByOrderByStartedAtDesc().stream().map(this::toRunView).toList();
+        return listRuns(null, null);
+    }
+
+    public java.util.List<ObjectNode> listRuns(String workflowId, String status) {
+        boolean hasWorkflow = workflowId != null && !workflowId.isBlank();
+        boolean hasStatus = status != null && !status.isBlank();
+        java.util.List<RunEntity> found;
+        if (hasWorkflow && hasStatus) {
+            found = runs.findTop100ByWorkflowIdAndStatusOrderByStartedAtDesc(workflowId, status);
+        } else if (hasWorkflow) {
+            found = runs.findTop100ByWorkflowIdOrderByStartedAtDesc(workflowId);
+        } else if (hasStatus) {
+            found = runs.findTop100ByStatusOrderByStartedAtDesc(status);
+        } else {
+            found = runs.findTop100ByOrderByStartedAtDesc();
+        }
+        return found.stream().map(this::toRunView).toList();
     }
 
     private void execute(RunEntity run, WorkflowEntity workflow, boolean resume) {

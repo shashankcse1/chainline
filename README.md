@@ -6,6 +6,7 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 
 - [What it does](#what-it-does)
 - [Run locally](#run-locally)
+- [Agent guide](#agent-guide)
 - [Configuration model](#configuration-model)
 - [Chaining and templates](#chaining-and-templates)
 - [Connections and authentication](#connections-and-authentication)
@@ -81,6 +82,30 @@ curl -s http://127.0.0.1:43147/health
 Management calls under `/api`, except `/api/hooks`, require an API key. Set `CHAINLINE_API_KEY`, or read the generated key from `./data/api-key`. Send it as `Authorization: Bearer <key>` or `X-Chainline-Key: <key>`. `/health` and `/mock` stay open.
 
 Config files can be JSON or YAML: `connections.json`, `scripts.json`, `workflows.json`, or the same names with `.yml` / `.yaml`. After the first load, change a saved id through the API. Restarting the service does not overwrite an id that is already stored.
+
+## Agent guide
+
+Use this loop when a program, rather than a person, is driving Chainline.
+
+1. Read `GET /api/schema` for connection kinds, step types, auth types, and the error shape.
+2. Create connections, then scripts, then the workflow. Save checks step ids, types, and required fields. It does not require the referenced connection to exist yet.
+3. `POST /api/workflows/validate` with the definition, or `POST /api/workflows/{id}/validate` for a saved workflow. The response is `{ "valid": true|false, "errors": [ { "stepId", "field", "message" } ] }`. This check also confirms that connections, scripts, and nested workflows exist.
+4. `POST /api/workflows/{id}/dry-run` with `{ "input": { ... } }`. The plan resolves templates it can, leaves unresolved `{{...}}` tokens in place, and does not call connectors or store a run.
+5. Start with `POST /api/workflows/{id}/runs` and `{ "action": "start", "input": { ... }, "idempotencyKey": "..." }`. Repeating the same key returns the existing run.
+6. Poll `GET /api/runs/{id}` until `status` is `succeeded`, `failed`, `paused`, or `cancelled`.
+7. Read `GET /api/audit/runs/{id}` for the redacted trail.
+
+Send the API key as `Authorization: Bearer <key>` or `X-Chainline-Key`. Errors look like `{ "error", "code", "retryable", "details" }`. A saved secret is returned empty, with a matching `<field>Set` flag. Send a blank secret on update to keep the stored value.
+
+```bash
+curl -s http://127.0.0.1:43147/api/schema \
+  -H "Authorization: Bearer $(cat ./data/api-key)"
+
+curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/dry-run \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
+  -d '{ "input": { "orderId": "1001" } }'
+```
 
 Useful service settings in `application.yml`:
 
@@ -2207,11 +2232,15 @@ Every `/api` call except `/api/hooks/{workflowId}` needs `Authorization: Bearer 
 | POST | `/api/connections/{id}/test` | Test a saved connection |
 | GET/POST | `/api/scripts` | List or create scripts |
 | GET/PUT/DELETE | `/api/scripts/{id}` | Read, update, or delete a script |
+| GET | `/api/schema` | Connection kinds, step types, auth types, and the agent loop |
 | GET/POST | `/api/workflows` | List or create workflows |
 | GET/PUT/DELETE | `/api/workflows/{id}` | Read, update, or delete a workflow |
-| POST | `/api/workflows/{id}/runs` | Start, pause, resume, or cancel a run from the body. A workflow `response` can replace the body and set the HTTP status |
+| POST | `/api/workflows/validate` | Validate a definition without saving it |
+| POST | `/api/workflows/{id}/validate` | Validate a saved workflow, including referenced ids |
+| POST | `/api/workflows/{id}/dry-run` | Plan a run without calling connectors or storing a run |
+| POST | `/api/workflows/{id}/runs` | Start, pause, resume, or cancel a run from the body. `"dryRun": true` returns a plan. A workflow `response` can replace the body and set the HTTP status |
 | POST | `/api/hooks/{workflowId}` | Start a run from a webhook body. Uses the same `response` mapping. Optional webhook auth can require a shared secret or HMAC signature. Does not use the management API key |
-| GET | `/api/runs` | Recent runs |
+| GET | `/api/runs` | Recent runs. Optional `workflowId` and `status` filters |
 | GET | `/api/runs/{id}` | Run state, checkpoints, and step output |
 | POST | `/api/runs` | Pause, resume, callback, or cancel a run from the body |
 | POST | `/api/runs/{id}` | Pause, resume, callback, or cancel that run from the body |

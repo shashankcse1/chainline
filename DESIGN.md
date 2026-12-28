@@ -511,11 +511,15 @@ The engine keeps the full checkpoint, including secrets, in D2. Reads returned t
 | POST | `/api/connections/{id}/test` | API key | Test a saved connection |
 | GET/POST | `/api/scripts` | API key | List or create scripts |
 | GET/PUT/DELETE | `/api/scripts/{id}` | API key | Read, update, or delete a script |
+| GET | `/api/schema` | API key | Connection kinds, step types, and the agent loop |
 | GET/POST | `/api/workflows` | API key | List or create workflows |
 | GET/PUT/DELETE | `/api/workflows/{id}` | API key | Read, update, or delete a workflow |
+| POST | `/api/workflows/validate` | API key | Validate a definition without saving |
+| POST | `/api/workflows/{id}/validate` | API key | Validate a saved workflow |
+| POST | `/api/workflows/{id}/dry-run` | API key | Plan a run without side effects |
 | POST | `/api/workflows/{id}/runs` | API key | Start, pause, resume, or cancel |
 | POST | `/api/hooks/{workflowId}` | Webhook auth if configured | Start a run from a webhook body |
-| GET | `/api/runs` | API key | Latest 100 runs |
+| GET | `/api/runs` | API key | Latest 100 runs, optionally filtered by `workflowId` and `status` |
 | GET | `/api/runs/{id}` | API key | Run state and step checkpoints |
 | POST | `/api/runs` | API key | Pause, resume, callback, or cancel |
 | POST | `/api/runs/{id}` | API key | Same control actions for that run |

@@ -31,7 +31,7 @@ public class ApiKeyFilter extends OncePerRequestFilter {
             throws ServletException, IOException {
         long length = request.getContentLengthLong();
         if (length > properties.getMaxPayloadBytes()) {
-            write(response, HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE, "Request body exceeded size limit");
+            write(response, HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE, "PAYLOAD_TOO_LARGE", "Request body exceeded size limit");
             return;
         }
 
@@ -46,7 +46,7 @@ public class ApiKeyFilter extends OncePerRequestFilter {
                 if (!apiAccess.matches(provided)) {
                     AuditContext.set("anonymous");
                     audit.record("api.auth.fail", "api", path, null, Map.of("method", request.getMethod()));
-                    write(response, HttpServletResponse.SC_UNAUTHORIZED, "API authentication failed");
+                    write(response, HttpServletResponse.SC_UNAUTHORIZED, "UNAUTHENTICATED", "API authentication failed");
                     return;
                 }
                 AuditContext.set("api");
@@ -71,9 +71,9 @@ public class ApiKeyFilter extends OncePerRequestFilter {
         return null;
     }
 
-    private void write(HttpServletResponse response, int status, String error) throws IOException {
+    private void write(HttpServletResponse response, int status, String code, String error) throws IOException {
         response.setStatus(status);
         response.setContentType("application/json");
-        response.getWriter().write("{\"error\":\"" + error + "\"}");
+        response.getWriter().write("{\"error\":\"" + error + "\",\"code\":\"" + code + "\",\"retryable\":false}");
     }
 }

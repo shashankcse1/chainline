@@ -2,6 +2,9 @@ package com.chainline.api;
 
 import com.chainline.engine.CatalogService;
 import com.chainline.engine.ChainEngine;
+import com.chainline.engine.DryRunService;
+import com.chainline.engine.WorkflowValidator;
+import com.chainline.domain.Jsons;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.List;
@@ -23,10 +26,21 @@ import org.springframework.web.bind.annotation.RestController;
 public class WorkflowController {
     private final CatalogService catalog;
     private final ChainEngine engine;
+    private final WorkflowValidator validator;
+    private final DryRunService dryRuns;
+    private final Jsons jsons;
 
-    public WorkflowController(CatalogService catalog, ChainEngine engine) {
+    public WorkflowController(
+            CatalogService catalog,
+            ChainEngine engine,
+            WorkflowValidator validator,
+            DryRunService dryRuns,
+            Jsons jsons) {
         this.catalog = catalog;
         this.engine = engine;
+        this.validator = validator;
+        this.dryRuns = dryRuns;
+        this.jsons = jsons;
     }
 
     @GetMapping
@@ -34,9 +48,25 @@ public class WorkflowController {
         return catalog.listWorkflows();
     }
 
+    @PostMapping("/validate")
+    public ObjectNode validateBody(@RequestBody JsonNode body) {
+        JsonNode definition = body != null && body.has("definition") ? body.get("definition") : body;
+        return validator.validate(definition, true);
+    }
+
     @GetMapping("/{id}")
     public ObjectNode get(@PathVariable String id) {
         return catalog.getWorkflow(id);
+    }
+
+    @PostMapping("/{id}/validate")
+    public ObjectNode validateSaved(@PathVariable String id) {
+        return validator.validate(jsons.read(catalog.requireWorkflow(id).getDefinitionJson()), true);
+    }
+
+    @PostMapping("/{id}/dry-run")
+    public ObjectNode dryRun(@PathVariable String id, @RequestBody(required = false) JsonNode body) {
+        return dryRuns.dryRun(id, body == null ? com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode() : body);
     }
 
     @PostMapping

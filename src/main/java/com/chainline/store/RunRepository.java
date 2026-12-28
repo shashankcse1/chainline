@@ -9,5 +9,11 @@ public interface RunRepository extends JpaRepository<RunEntity, String> {
 
     List<RunEntity> findTop100ByOrderByStartedAtDesc();
 
+    List<RunEntity> findTop100ByWorkflowIdOrderByStartedAtDesc(String workflowId);
+
+    List<RunEntity> findTop100ByStatusOrderByStartedAtDesc(String status);
+
+    List<RunEntity> findTop100ByWorkflowIdAndStatusOrderByStartedAtDesc(String workflowId, String status);
+
     List<RunEntity> findByStatus(String status);
 }
