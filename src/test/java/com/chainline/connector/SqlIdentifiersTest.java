@@ -11,6 +11,7 @@ class SqlIdentifiersTest {
         assertEquals("`customers`", SqlIdentifiers.quote("mysql", "customers"));
         assertEquals("[customers]", SqlIdentifiers.quote("sqlserver", "customers"));
         assertEquals("\"CUSTOMERS\"", SqlIdentifiers.quote("snowflake", "customers"));
+        assertEquals("\"CUSTOMERS\"", SqlIdentifiers.quote("oracle", "customers"));
     }
 
     @Test

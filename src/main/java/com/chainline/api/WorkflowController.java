@@ -77,10 +77,11 @@ public class WorkflowController {
 
     @PutMapping("/{id}")
     public ObjectNode update(@PathVariable String id, @RequestBody JsonNode body) {
-        if (body instanceof ObjectNode object) {
-            object.put("id", id);
+        if (!(body instanceof ObjectNode object)) {
+            throw new ApiException(400, "Request body must be an object");
         }
-        return catalog.saveWorkflow(body, false);
+        object.put("id", id);
+        return catalog.saveWorkflow(object, false);
     }
 
     @DeleteMapping("/{id}")

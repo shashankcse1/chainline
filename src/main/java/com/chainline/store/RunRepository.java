@@ -5,15 +5,17 @@ import java.util.Optional;
 import org.springframework.data.jpa.repository.JpaRepository;
 
 public interface RunRepository extends JpaRepository<RunEntity, String> {
-    Optional<RunEntity> findByIdempotencyKey(String idempotencyKey);
+    Optional<RunEntity> findByWorkflowIdAndIdempotencyKey(String workflowId, String idempotencyKey);
 
-    List<RunEntity> findTop100ByOrderByStartedAtDesc();
+    List<RunEntity> findAllByOrderByStartedAtDesc();
 
-    List<RunEntity> findTop100ByWorkflowIdOrderByStartedAtDesc(String workflowId);
+    List<RunEntity> findByWorkflowIdOrderByStartedAtDesc(String workflowId);
 
-    List<RunEntity> findTop100ByStatusOrderByStartedAtDesc(String status);
+    List<RunEntity> findByStatusOrderByStartedAtDesc(String status);
 
-    List<RunEntity> findTop100ByWorkflowIdAndStatusOrderByStartedAtDesc(String workflowId, String status);
+    List<RunEntity> findByWorkflowIdAndStatusOrderByStartedAtDesc(String workflowId, String status);
+
+    List<RunEntity> findByWorkflowId(String workflowId);
 
     List<RunEntity> findByStatus(String status);
 }

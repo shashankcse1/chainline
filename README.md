@@ -39,7 +39,7 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - REST payloads: JSON, form posts, multipart file upload, and file download
 - REST auth: none, basic, bearer, API key in a header or query string, custom headers, OAuth2 client credentials, OAuth2 refresh token, JWT bearer, mutual TLS, Azure AD, and managed identity
 - GraphQL and SOAP/XML calls on a REST connection. A GraphQL HTTP 200 with an `errors` array fails the step unless `acceptGraphqlErrors` is true. A SOAP HTTP 200 with a `Fault` fails the step unless `acceptSoapFault` is true
-- Database connections for MySQL, SQL Server, Snowflake, and H2, with a JDBC connection pool per saved connection
+- Database connections for MySQL, SQL Server, Snowflake, Oracle, and H2, with a JDBC connection pool per saved connection
 - Active Directory connections over JNDI/LDAP, including search, lookup, authenticate, add, modify, delete, and compare
 - File, SFTP, and object-storage connections
 - Database steps for table select/insert/update/delete/upsert, bulk update, stored procedures, and a transaction around several SQL steps
@@ -81,7 +81,7 @@ mvn test
 curl -s http://127.0.0.1:43147/health
 ```
 
-Management calls under `/api`, except `/api/hooks`, require an API key. Set `CHAINLINE_API_KEY`, or read the generated key from `./data/api-key`. Send it as `Authorization: Bearer <key>` or `X-Chainline-Key: <key>`. `/health` and `/mock` stay open.
+Management calls under `/api`, except `/api/hooks`, require an API key. Set `CHAINLINE_API_KEY`, or read the generated key from `./data/api-key`. Send it as `Authorization: Bearer <key>` or `X-Chainline-Key: <key>`. `/health` stays open. `/mock` accepts loopback callers only.
 
 Config files can be JSON or YAML: `connections.json`, `scripts.json`, `workflows.json`, or the same names with `.yml` / `.yaml`. After the first load, change a saved id through the API. Restarting the service does not overwrite an id that is already stored.
 
@@ -174,7 +174,7 @@ A workflow definition looks like this:
 
 Optional definition fields: `mode`, `maxConcurrency`, `resilience`, `trigger`, `compensate`, `response`, `input`, and `timeoutMs`. `mode` is `serial` by default. `"mode": "parallel"` runs the top-level steps together. `input` validates the run payload before the first step. `timeoutMs` fails the whole run if it is still going after that many milliseconds.
 
-Every step needs an `id`. Connector steps also need `type` and `connectionId`. An `if`/`else` step can use `"type": "if"` or just `if` / `then` / `else`. A `switch` step can use `"type": "switch"` or just `switch` / `cases` / `default`. Other control-flow and data steps use `type` values such as `serial`, `parallel`, `workflow`, `map`, `paginate`, `poll`, `try`, `delay`, `while`, `wait`, `filter`, `flatten`, `groupBy`, `aggregate`, `chunk`, and `transaction`. A `forEach` step needs `forEach` and nested `steps`. A `forEach` step can also set `"mode": "parallel"`.
+Every step needs an `id`. Connector steps also need `type` and `connectionId`. An `if`/`else` step can use `"type": "if"` or just `if` / `then` / `else`. A `switch` step can use `"type": "switch"` or just `switch` / `cases` / `default`. Other control-flow and data steps use `type` values such as `serial`, `parallel`, `workflow`, `map`, `set`, `paginate`, `poll`, `try`, `delay`, `while`, `wait`, `filter`, `flatten`, `groupBy`, `aggregate`, `chunk`, and `transaction`. A `forEach` step needs `forEach` and nested `steps`. A `forEach` step can also set `"mode": "parallel"`.
 
 ## Chaining and templates
 
@@ -207,6 +207,7 @@ You can mix any order: REST → Active Directory → MySQL → script → Snowfl
 | `{{steps.allRows.items.0.id}}` | First collected pagination item |
 | `{{item.id}}`, `{{index}}`, `{{person.id}}` | Current `forEach` item, index, or `as` alias |
 | `{{page.cursor}}`, `{{page.index}}`, `{{page.offset}}` | Current pagination page |
+| `{{vars.orderId}}` | Local variable declared on the workflow or written by a `set` step |
 | `{{run.status}}`, `{{run.error}}`, `{{run.id}}` | Run status, error, and id on a caller `response` |
 | `"{{steps.search.body}}"` | The whole array or object, when the template is the entire value |
 
@@ -328,7 +329,7 @@ Authentication lives on the **connection**, not on each step. Every step that us
 | Kind | Auth |
 | --- | --- |
 | `rest` | `auth.type`: `none`, `basic`, `bearer`, `apiKey`, `custom`, `oauth2ClientCredentials`, `oauth2RefreshToken`, `jwtBearer`, `azureAd`, `azureManagedIdentity`. Optional `tls` for mutual TLS. |
-| `mysql`, `sqlserver`, `snowflake`, `h2` | `username` and `password`. Snowflake can also use `account`, `warehouse`, `role`, and `privateKey`. H2 can use `jdbcUrl` or `database`. |
+| `mysql`, `sqlserver`, `snowflake`, `oracle`, `h2` | `username` and `password`. Snowflake can also use `account`, `warehouse`, `role`, and `privateKey`. Oracle uses `host` plus `service` or `sid`. H2 can use `jdbcUrl` or `database`. |
 | `ad` | JNDI bind with `bindDn` or `username`, plus `password` |
 | `script` | Local runtime only: `bash` or `powershell` |
 | `file` | Local directory `root`. Paths stay inside that root. |
@@ -566,7 +567,8 @@ The sample `orders-mysql` connection uses `${ORDERS_MYSQL_PASSWORD}`. Export tha
 | `if` | `if` or `when`, plus `then` / `else` | Choose one branch |
 | `switch` | `switch` or `on`, `cases`, optional `default` | Choose one case |
 | `try` | `try`, optional `catch` and `finally` | Catch a failed child without failing the run |
-| `delay` | `delayMs` | Wait, then continue |
+| `set` | `variables` | Write local variables onto the run |
+| `delay` | `delayMs`, seconds, minutes, hours, `delay`, or `until` | Wait, then continue |
 | `while` | `while` or `until`, nested `steps` | Repeat until the condition is false |
 | `wait` | none | Pause until an external callback |
 | `serial` | nested `steps` | Run children one after another as one group |
@@ -1243,11 +1245,37 @@ The try output includes `caught`, plus the child outputs under `try`, `catch`, a
 
 ### Delay, while, wait, and timeout
 
-**Delay** waits, then continues:
+**Local variables** live on the run as `vars`. Declare them on the workflow, or write them with a `set` step. Later steps read `{{vars.name}}`. Values can be templates.
+
+```json
+{
+  "variables": { "region": "east", "pause": "2s" },
+  "steps": [
+    {
+      "id": "remember",
+      "type": "set",
+      "variables": { "orderId": "{{input.orderId}}", "region": "{{vars.region}}" }
+    }
+  ]
+}
+```
+
+A `set` step stores the updated `vars` object as its output. Variables are checkpointed with the run, so pause and resume keep them.
+
+**Delay** waits, then continues. `delayMs` is still accepted. You can also use seconds, minutes, hours, days, a duration string, or a date:
 
 ```json
 { "id": "pauseBriefly", "type": "delay", "delayMs": 30000 }
+{ "id": "pauseSeconds", "type": "delay", "delaySeconds": 30 }
+{ "id": "pauseMinutes", "type": "delay", "delayMinutes": 5 }
+{ "id": "pauseHours", "type": "delay", "delayHours": 1 }
+{ "id": "pauseText", "type": "delay", "delay": "2h" }
+{ "id": "pauseUntil", "type": "delay", "until": "2026-12-30T09:00:00Z" }
+{ "id": "pauseDate", "type": "delay", "date": "2026-12-30" }
+{ "id": "pauseVar", "type": "delay", "delay": "{{vars.pause}}" }
 ```
+
+Duration text accepts `ms`, `s`, `m`, `h`, and `d`, including words such as `seconds` and `minutes`. A date-only value waits until 00:00 UTC on that date. A date already in the past waits zero milliseconds. One delay cannot exceed `chainline.max-delay-ms`, which defaults to 24 hours. The step output stores the actual `delayedMs`.
 
 **While** repeats nested steps while a condition stays true. This is a general loop, separate from poll-until.
 
@@ -1673,6 +1701,22 @@ A `transaction` step runs several SQL steps on one connection and commits only i
 
 If any child fails, the transaction rolls back. The successful output includes `committed: true` and each child result under `steps`.
 
+### Transform step
+
+A `transform` step resolves `value`, then can rename, default, omit, or pick fields. It does not call a connector. Dry-run computes the transformed value when every template is resolved.
+
+```json
+{
+  "id": "shapeOrder",
+  "type": "transform",
+  "value": "{{steps.fetchOrder.body}}",
+  "rename": { "id": "orderId" },
+  "defaults": { "status": "new" },
+  "omit": ["internalNote"],
+  "pick": ["orderId", "customerId", "status"]
+}
+```
+
 ### Map step
 
 ```json
@@ -1861,7 +1905,7 @@ curl -s http://127.0.0.1:43147/api/hooks/fulfill-order \
   -d '{ "orderId": "1001" }'
 ```
 
-A workflow can require webhook authentication. `sharedSecret` compares a header with the configured secret. `hmac` checks `X-Hub-Signature-256` against HMAC-SHA256 of the raw body.
+A webhook call is rejected unless the workflow sets webhook authentication. `sharedSecret` compares a header with the configured secret. `hmac` checks `X-Hub-Signature-256` against HMAC-SHA256 of the raw body. A local sample can opt out with `"auth": { "type": "none" }`. The sample `fulfill-order` workflow uses that opt-out so the hook example below still runs.
 
 ```json
 {
@@ -2116,7 +2160,7 @@ curl -s -X POST http://127.0.0.1:43147/mock/gate/open
 
 ## Audit and secret trimming
 
-Every run writes an audit trail to the database and to the application log. Read it with:
+Every run writes an audit trail and to the application log. Set `CHAINLINE_AUDIT_JDBC_URL`, `CHAINLINE_AUDIT_USERNAME`, and `CHAINLINE_AUDIT_PASSWORD` to store audit events in MySQL. When that URL is empty, audit events stay in the local H2 database so tests and a laptop run still work. Read it with:
 
 ```bash
 curl -s http://127.0.0.1:43147/api/audit/runs/<runId> \
@@ -2140,8 +2184,12 @@ Audit events record the actor: `api` for a keyed management call, `webhook` for 
 
 ## Security
 
-- Management and run APIs require the API key. Webhook calls use the workflow webhook secret or HMAC when that auth is configured.
-- The H2 state database is a local file. It is not opened for other processes.
+- Management and run APIs require the API key. A webhook call requires workflow webhook auth unless the workflow explicitly sets `auth.type` to `none`.
+- `/mock` accepts loopback callers only.
+- The H2 catalog database is a local file. Audit events go to MySQL when `CHAINLINE_AUDIT_JDBC_URL` is set.
+- `PUT` updates an existing connection, script, or workflow. It returns 404 when the id is missing.
+- Deleting a connection, script, or workflow fails with 409 while another workflow still references it.
+- A failed connection test returns HTTP 502 with `success: false`.
 - File steps stay inside the connection root, including when a path goes through a symbolic link.
 - REST, storage, and OAuth calls reject link-local and cloud metadata addresses, URLs with embedded credentials, and redirects to those addresses.
 - JDBC URLs must match the connection kind. Options that run scripts or load local files are rejected. Raw SQL cannot include a second statement or a comment.
@@ -2231,7 +2279,10 @@ Every `/api` call except `/api/hooks/{workflowId}` needs `Authorization: Bearer 
 | GET | `/health` | Liveness |
 | GET/POST | `/api/connections` | List or create connections. Requires the API key |
 | GET/PUT/DELETE | `/api/connections/{id}` | Read, update, or delete a connection |
-| POST | `/api/connections/{id}/test` | Test a saved connection |
+| POST | `/api/connections/{id}/test` | Test a saved connection. A failed probe returns HTTP 502 |
+| POST | `/api/connections/test` | Test an unsaved connection body |
+| POST | `/api/connections/{id}/dry-run` | Show the resolved connection plan without calling it |
+| POST | `/api/connections/dry-run` | Show the plan for an unsaved connection body |
 | GET/POST | `/api/scripts` | List or create scripts |
 | GET/PUT/DELETE | `/api/scripts/{id}` | Read, update, or delete a script |
 | GET | `/api/schema` | Connection kinds, step types, auth types, and the agent loop |
@@ -2241,10 +2292,10 @@ Every `/api` call except `/api/hooks/{workflowId}` needs `Authorization: Bearer 
 | POST | `/api/workflows/{id}/validate` | Validate a saved workflow, including referenced ids |
 | POST | `/api/workflows/{id}/dry-run` | Plan a run without calling connectors or storing a run |
 | POST | `/api/workflows/{id}/runs` | Start, pause, resume, or cancel a run from the body. `"dryRun": true` returns a plan. A workflow `response` can replace the body and set the HTTP status |
-| POST | `/api/hooks/{workflowId}` | Start a run from a webhook body. Uses the same `response` mapping. Optional webhook auth can require a shared secret or HMAC signature. Does not use the management API key |
-| GET | `/api/runs` | Recent runs. Optional `workflowId` and `status` filters |
+| POST | `/api/hooks/{workflowId}` | Start a run from a webhook body. Uses the same `response` mapping. Requires webhook auth unless the workflow sets `auth.type` to `none`. Does not use the management API key |
+| GET | `/api/runs` | Recent runs. Optional `workflowId`, `status`, `limit`, and `offset` |
 | GET | `/api/runs/{id}` | Run state, checkpoints, and step output |
 | POST | `/api/runs` | Pause, resume, callback, or cancel a run from the body |
 | POST | `/api/runs/{id}` | Pause, resume, callback, or cancel that run from the body |
-| GET | `/api/audit` | Recent audit events |
+| GET | `/api/audit` | Recent audit events. Optional `limit` and `offset` |
 | GET | `/api/audit/runs/{runId}` | Audit events for one run |

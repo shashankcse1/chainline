@@ -21,8 +21,10 @@ public class WebhookAuth {
 
     public void verify(JsonNode definition, HeaderLookup headers, byte[] rawBody) {
         JsonNode auth = definition.path("trigger").path("webhook").path("auth");
-        if (auth.isMissingNode() || auth.isNull() || auth.path("type").asText("").isBlank()
-                || "none".equalsIgnoreCase(auth.path("type").asText())) {
+        if (auth.isMissingNode() || auth.isNull() || auth.path("type").asText("").isBlank()) {
+            throw new ApiException(401, "Webhook authentication is required");
+        }
+        if ("none".equalsIgnoreCase(auth.path("type").asText())) {
             return;
         }
         String type = auth.path("type").asText("").toLowerCase(Locale.ROOT);

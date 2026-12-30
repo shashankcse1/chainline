@@ -26,8 +26,10 @@ public class RunController {
     @GetMapping
     public List<ObjectNode> list(
             @RequestParam(required = false) String workflowId,
-            @RequestParam(required = false) String status) {
-        return engine.listRuns(workflowId, status);
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false, defaultValue = "100") int limit,
+            @RequestParam(required = false, defaultValue = "0") int offset) {
+        return engine.listRuns(workflowId, status, limit, offset);
     }
 
     @GetMapping("/{id}")

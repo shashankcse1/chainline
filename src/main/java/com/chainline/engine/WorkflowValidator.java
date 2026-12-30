@@ -20,13 +20,13 @@ import org.springframework.stereotype.Component;
 public class WorkflowValidator {
     private static final Pattern TEMPLATE = Pattern.compile("\\{\\{\\s*([^}]+?)\\s*}}");
     private static final Set<String> CONNECTOR_TYPES = Set.of(
-            "rest", "graphql", "soap", "mysql", "sqlserver", "snowflake", "h2", "database",
+            "rest", "graphql", "soap", "mysql", "sqlserver", "snowflake", "oracle", "h2", "database",
             "ad", "jndi", "ldap", "script", "file", "sftp", "storage", "blob", "s3",
             "paginate", "poll");
     private static final Set<String> CONTROL_TYPES = Set.of(
             "if", "switch", "serial", "parallel", "foreach", "workflow", "map", "try",
             "delay", "while", "wait", "filter", "flatten", "groupby", "aggregate", "chunk",
-            "transaction");
+            "transaction", "set", "assign", "variables", "transform");
     private static final Set<String> NESTED = Set.of(
             "steps", "then", "else", "default", "try", "catch", "finally", "compensate");
 
@@ -105,6 +105,9 @@ public class WorkflowValidator {
         }
         if ("delay".equals(type) || "waitms".equals(type)) {
             return "delay";
+        }
+        if ("set".equals(type) || "assign".equals(type) || "variables".equals(type)) {
+            return "set";
         }
         if ("while".equals(type) || step.has("while")) {
             return "while";
@@ -215,6 +218,9 @@ public class WorkflowValidator {
             }
             if ("transaction".equals(type) && (!step.path("steps").isArray() || step.path("steps").isEmpty())) {
                 add(errors, stepId, "steps", "transaction step requires a non-empty steps array");
+            }
+            if ("set".equals(type) && !step.path("variables").isObject() && !step.path("value").isObject()) {
+                add(errors, stepId, "variables", "set step requires a variables object");
             }
             checkTemplates(step, stepId, ids, errors);
             walk(step.path("steps"), ids, seen, errors, checkReferences, insideTransaction || "transaction".equals(type));

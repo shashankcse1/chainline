@@ -5,10 +5,13 @@ import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
 import jakarta.persistence.Lob;
 import jakarta.persistence.Table;
+import jakarta.persistence.UniqueConstraint;
 import java.time.Instant;
 
 @Entity
-@Table(name = "runs")
+@Table(
+        name = "runs",
+        uniqueConstraints = @UniqueConstraint(name = "uk_runs_workflow_idempotency", columnNames = {"workflowId", "idempotencyKey"}))
 public class RunEntity {
     @Id
     private String id;
@@ -29,7 +32,6 @@ public class RunEntity {
     private String failedStepId;
     private int attempt;
 
-    @Column(unique = true)
     private String idempotencyKey;
 
     @Lob

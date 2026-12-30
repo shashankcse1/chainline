@@ -239,10 +239,12 @@ flowchart TD
 | `foreach` | Runs nested steps for each item. `mode: parallel` runs items together |
 | `workflow` | Runs another workflow. Nesting is limited to depth 8 |
 | `map` | Writes a mapped object into the step output |
+| `transform` | Renames, defaults, omits, or picks fields on a value |
 | `paginate` | Repeats a REST or database call across pages |
 | `poll` | Repeats until a condition passes or attempts run out |
 | `try` | Runs `try`, then `catch` on failure, then `finally` |
-| `delay` | Sleeps for `delayMs` |
+| `set` | Writes local variables onto `vars` |
+| `delay` | Sleeps for milliseconds, seconds, minutes, hours, a duration string, or until a date |
 | `while` | Repeats while a condition holds, with a loop guard |
 | `wait` | Pauses until callback or timeout |
 | `filter`, `flatten`, `groupBy`, `aggregate`, `chunk` | Array helpers |
@@ -516,7 +518,9 @@ The engine keeps the full checkpoint, including secrets, in D2. Reads returned t
 | POST | `/api/workflows/{id}/validate` | API key | Validate a saved workflow |
 | POST | `/api/workflows/{id}/dry-run` | API key | Plan a run without side effects |
 | POST | `/api/workflows/{id}/runs` | API key | Start, pause, resume, or cancel |
-| POST | `/api/hooks/{workflowId}` | Webhook auth if configured | Start a run from a webhook body |
+| POST | `/api/hooks/{workflowId}` | Webhook auth required unless type is none | Start a run from a webhook body |
+| POST | `/api/connections/test` | API key | Test an unsaved connection |
+| POST | `/api/connections/{id}/dry-run` | API key | Plan a connection check without calling it |
 | GET | `/api/runs` | API key | Latest 100 runs, optionally filtered by `workflowId` and `status` |
 | GET | `/api/runs/{id}` | API key | Run state and step checkpoints |
 | POST | `/api/runs` | API key | Pause, resume, callback, or cancel |

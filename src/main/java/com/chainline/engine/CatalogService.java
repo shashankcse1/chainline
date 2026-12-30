@@ -33,7 +33,7 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class CatalogService {
     private static final Set<String> KINDS = Set.of(
-            "rest", "mysql", "sqlserver", "snowflake", "h2", "script", "ad", "jndi", "ldap",
+            "rest", "mysql", "sqlserver", "snowflake", "oracle", "h2", "script", "ad", "jndi", "ldap",
             "file", "sftp", "storage", "blob", "s3");
     private final ConnectionRepository connections;
     private final ScriptRepository scripts;
@@ -101,11 +101,14 @@ public class CatalogService {
         }
         String kind = normalizeKind(body.path("kind").asText(""));
         if (!KINDS.contains(kind)) {
-            throw new ApiException(400, "kind must be rest, mysql, sqlserver, snowflake, h2, script, ad, file, sftp, or storage");
+            throw new ApiException(400, "kind must be rest, mysql, sqlserver, snowflake, oracle, h2, script, ad, file, sftp, or storage");
         }
         ConnectionEntity entity = connections.findById(id).orElse(null);
         if (create && entity != null) {
             throw new ApiException(409, "Connection already exists: " + id);
+        }
+        if (!create && entity == null) {
+            throw new ApiException(404, "Connection not found: " + id);
         }
         Instant now = Instant.now();
         if (entity == null) {
@@ -131,6 +134,7 @@ public class CatalogService {
     @Transactional
     public void deleteConnection(String id) {
         requireConnection(id);
+        rejectIfReferenced("connection", id);
         connections.deleteById(id);
         jdbcConnector.evict(id);
         audit.record("connection.delete", "connection", id, null, Map.of());
@@ -138,10 +142,43 @@ public class CatalogService {
 
     public ObjectNode testConnection(String id) {
         ConnectionEntity entity = requireConnection(id);
-        JsonNode config = envSecrets.resolve(jsons.read(entity.getConfigJson()));
-        StepResult result = switch (entity.getKind()) {
+        return probe(entity.getId(), entity.getKind(), jsons.read(entity.getConfigJson()), "connection.test");
+    }
+
+    public ObjectNode testConnection(JsonNode body) {
+        String kind = normalizeKind(body.path("kind").asText(""));
+        if (!KINDS.contains(kind)) {
+            throw new ApiException(400, "kind must be rest, mysql, sqlserver, snowflake, oracle, h2, script, ad, file, sftp, or storage");
+        }
+        JsonNode config = body.path("config");
+        if (!config.isObject()) {
+            throw new ApiException(400, "config is required");
+        }
+        return probe(null, kind, config, "connection.test");
+    }
+
+    public ObjectNode dryRunConnection(String id) {
+        ConnectionEntity entity = requireConnection(id);
+        return dryRunView(entity.getId(), entity.getKind(), jsons.read(entity.getConfigJson()));
+    }
+
+    public ObjectNode dryRunConnection(JsonNode body) {
+        String kind = normalizeKind(body.path("kind").asText(""));
+        if (!KINDS.contains(kind)) {
+            throw new ApiException(400, "kind must be rest, mysql, sqlserver, snowflake, oracle, h2, script, ad, file, sftp, or storage");
+        }
+        JsonNode config = body.path("config");
+        if (!config.isObject()) {
+            throw new ApiException(400, "config is required");
+        }
+        return dryRunView(body.path("id").asText(null), kind, config);
+    }
+
+    private ObjectNode probe(String id, String kind, JsonNode storedConfig, String action) {
+        JsonNode config = envSecrets.resolve(storedConfig);
+        StepResult result = switch (kind) {
             case "rest" -> restConnector.test(config);
-            case "mysql", "sqlserver", "snowflake", "h2" -> jdbcConnector.test(entity.getId(), entity.getKind(), config);
+            case "mysql", "sqlserver", "snowflake", "oracle", "h2" -> jdbcConnector.test(id, kind, config);
             case "ad" -> jndiConnector.test(config);
             case "script" -> StepResult.ok(jsons.toNode(Map.of("ok", true, "runtime", config.path("runtime").asText("bash"))));
             case "file" -> fileConnector.test(config);
@@ -149,7 +186,7 @@ public class CatalogService {
             case "storage", "blob", "s3" -> storageConnector.test(config);
             default -> StepResult.fail("Unsupported connection kind", null);
         };
-        audit.record("connection.test", "connection", id, null, Map.of("success", result.success()));
+        audit.record(action, "connection", id, null, Map.of("success", result.success(), "kind", kind));
         ObjectNode view = jsons.mapper().createObjectNode();
         view.put("success", result.success());
         view.set("output", result.output());
@@ -159,8 +196,34 @@ public class CatalogService {
         return view;
     }
 
-    public List<ScriptEntity> listScripts() {
-        return scripts.findAll();
+    private ObjectNode dryRunView(String id, String kind, JsonNode storedConfig) {
+        ObjectNode view = jsons.mapper().createObjectNode();
+        view.put("dryRun", true);
+        if (id != null && !id.isBlank()) {
+            view.put("id", id);
+        }
+        view.put("kind", kind);
+        view.set("config", redactor.redact(envSecrets.resolve(storedConfig)));
+        view.put("wouldCall", switch (kind) {
+            case "rest" -> "HTTP probe of the connection base URL";
+            case "mysql", "sqlserver", "snowflake", "oracle", "h2" -> "JDBC validation query";
+            case "ad" -> "Directory bind";
+            case "script" -> "Runtime check only";
+            case "file" -> "Root directory check";
+            case "sftp" -> "SFTP session check";
+            case "storage", "blob", "s3" -> "Object storage probe";
+            default -> "Unsupported connection kind";
+        });
+        audit.record("connection.dry-run", "connection", id, null, Map.of("kind", kind));
+        return view;
+    }
+
+    public List<ObjectNode> listScripts() {
+        return scripts.findAll().stream().map(this::toScriptView).toList();
+    }
+
+    public ObjectNode getScript(String id) {
+        return toScriptView(requireScript(id));
     }
 
     public ScriptEntity requireScript(String id) {
@@ -168,7 +231,7 @@ public class CatalogService {
     }
 
     @Transactional
-    public ScriptEntity saveScript(JsonNode body, boolean create) {
+    public ObjectNode saveScript(JsonNode body, boolean create) {
         String id = body.path("id").asText(null);
         if (id == null || id.isBlank()) {
             id = Ids.next("scr");
@@ -176,6 +239,9 @@ public class CatalogService {
         ScriptEntity entity = scripts.findById(id).orElse(null);
         if (create && entity != null) {
             throw new ApiException(409, "Script already exists: " + id);
+        }
+        if (!create && entity == null) {
+            throw new ApiException(404, "Script not found: " + id);
         }
         Instant now = Instant.now();
         if (entity == null) {
@@ -198,12 +264,13 @@ public class CatalogService {
         entity.setUpdatedAt(now);
         scripts.save(entity);
         audit.record(create ? "script.create" : "script.update", "script", id, null, Map.of("runtime", runtime));
-        return entity;
+        return toScriptView(entity);
     }
 
     @Transactional
     public void deleteScript(String id) {
         requireScript(id);
+        rejectIfReferenced("script", id);
         scripts.deleteById(id);
         audit.record("script.delete", "script", id, null, Map.of());
     }
@@ -230,6 +297,9 @@ public class CatalogService {
         if (create && entity != null) {
             throw new ApiException(409, "Workflow already exists: " + id);
         }
+        if (!create && entity == null) {
+            throw new ApiException(404, "Workflow not found: " + id);
+        }
         JsonNode definition = body.has("definition") ? body.get("definition") : body;
         validator.requireValid(definition, false);
         Instant now = Instant.now();
@@ -251,6 +321,7 @@ public class CatalogService {
     @Transactional
     public void deleteWorkflow(String id) {
         requireWorkflow(id);
+        rejectIfReferenced("workflow", id);
         workflows.deleteById(id);
         audit.record("workflow.delete", "workflow", id, null, Map.of());
     }
@@ -261,6 +332,22 @@ public class CatalogService {
         view.put("name", entity.getName());
         view.put("kind", entity.getKind());
         view.set("config", redactor.redact(jsons.read(entity.getConfigJson())));
+        view.put("createdAt", entity.getCreatedAt().toString());
+        view.put("updatedAt", entity.getUpdatedAt().toString());
+        return view;
+    }
+
+    public ObjectNode toScriptView(ScriptEntity entity) {
+        ObjectNode view = jsons.mapper().createObjectNode();
+        view.put("id", entity.getId());
+        view.put("name", entity.getName());
+        view.put("runtime", entity.getRuntime());
+        view.put("source", entity.getSource());
+        if (entity.getTimeoutMs() == null) {
+            view.putNull("timeoutMs");
+        } else {
+            view.put("timeoutMs", entity.getTimeoutMs());
+        }
         view.put("createdAt", entity.getCreatedAt().toString());
         view.put("updatedAt", entity.getUpdatedAt().toString());
         return view;
@@ -312,8 +399,27 @@ public class CatalogService {
             case "jndi", "ldap", "activedirectory", "active-directory" -> "ad";
             case "mssql", "sql_server" -> "sqlserver";
             case "blob", "s3" -> "storage";
+            case "ora" -> "oracle";
             default -> value;
         };
+    }
+
+    private void rejectIfReferenced(String kind, String id) {
+        for (WorkflowEntity workflow : workflows.findAll()) {
+            String definition = workflow.getDefinitionJson() == null ? "" : workflow.getDefinitionJson();
+            boolean referenced = switch (kind) {
+                case "connection" -> definition.contains("\"connectionId\":\"" + id + "\"")
+                        || definition.contains("\"connectionId\": \"" + id + "\"");
+                case "script" -> definition.contains("\"scriptId\":\"" + id + "\"")
+                        || definition.contains("\"scriptId\": \"" + id + "\"");
+                case "workflow" -> !workflow.getId().equals(id) && (definition.contains("\"workflowId\":\"" + id + "\"")
+                        || definition.contains("\"workflowId\": \"" + id + "\""));
+                default -> false;
+            };
+            if (referenced) {
+                throw new ApiException(409, kind + " " + id + " is still used by workflow " + workflow.getId());
+            }
+        }
     }
 
     public List<String> connectionIds() {

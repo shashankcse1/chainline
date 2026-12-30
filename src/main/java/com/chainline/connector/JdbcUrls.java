@@ -28,6 +28,7 @@ public final class JdbcUrls {
             case "sqlserver" -> "jdbc:sqlserver:";
             case "snowflake" -> "jdbc:snowflake:";
             case "h2" -> "jdbc:h2:";
+            case "oracle" -> "jdbc:oracle:";
             default -> throw new IllegalArgumentException("Unsupported database kind: " + dialect);
         };
         if (!lower.startsWith(prefix)) {

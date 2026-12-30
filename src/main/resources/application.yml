@@ -37,3 +37,8 @@ chainline:
   thread-pool-size: 32
   api-auth-enabled: true
   api-key: ${CHAINLINE_API_KEY:}
+  max-delay-ms: 86400000
+  audit:
+    url: ${CHAINLINE_AUDIT_JDBC_URL:}
+    username: ${CHAINLINE_AUDIT_USERNAME:chainline}
+    password: ${CHAINLINE_AUDIT_PASSWORD:}

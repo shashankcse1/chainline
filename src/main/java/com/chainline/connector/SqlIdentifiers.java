@@ -21,6 +21,7 @@ public final class SqlIdentifiers {
             case "mysql", "h2" -> "`" + safe + "`";
             case "sqlserver" -> "[" + safe + "]";
             case "snowflake" -> "\"" + safe.toUpperCase(Locale.ROOT) + "\"";
+            case "oracle" -> "\"" + safe.toUpperCase(Locale.ROOT) + "\"";
             default -> throw new IllegalArgumentException("Unsupported database dialect: " + dialect);
         };
     }

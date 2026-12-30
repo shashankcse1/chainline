@@ -47,11 +47,13 @@ public class DryRunService {
         ObjectNode context = jsons.mapper().createObjectNode();
         context.set("input", input);
         context.set("steps", jsons.mapper().createObjectNode());
+        context.set("vars", declaredVariables(definition, context));
         ObjectNode plan = jsons.mapper().createObjectNode();
         plan.put("dryRun", true);
         plan.put("workflowId", workflowId);
         plan.put("enabled", workflow.isEnabled());
         plan.set("input", input);
+        plan.set("vars", context.get("vars"));
         plan.set("steps", planSteps(definition.path("steps"), context));
         if (definition.has("compensate")) {
             plan.set("compensate", planSteps(definition.get("compensate"), context));
@@ -117,6 +119,26 @@ public class DryRunService {
             case "workflow" -> {
                 planned.put("workflowId", step.path("workflowId").asText());
                 planned.set("input", templates.resolvePreserving(step.path("input"), context));
+            }
+            case "transform" -> {
+                JsonNode source = step.has("value") ? step.get("value") : step.get("output");
+                JsonNode resolved = templates.resolvePreserving(source, context);
+                if (resolved != null && !templates.unresolved(resolved) && !templates.unresolved(step)) {
+                    planned.set("value", TransformSupport.apply(templates.resolve(source, context), templates.resolve(step, context), jsons.mapper()));
+                } else {
+                    planned.set("value", resolved);
+                }
+            }
+            case "set" -> {
+                JsonNode source = step.has("variables") ? step.get("variables") : step.get("value");
+                JsonNode resolved = templates.resolvePreserving(source, context);
+                planned.set("variables", resolved);
+                if (resolved != null && resolved.isObject() && !templates.unresolved(resolved)) {
+                    ObjectNode vars = context.has("vars") && context.get("vars").isObject()
+                            ? (ObjectNode) context.get("vars")
+                            : context.putObject("vars");
+                    resolved.fields().forEachRemaining(entry -> vars.set(entry.getKey(), entry.getValue()));
+                }
             }
             default -> planned.set("request", plannedRequest(step, context));
         }
@@ -221,7 +243,25 @@ public class DryRunService {
         copyResolved(step, request, context, "value");
         copyResolved(step, request, context, "items");
         copyResolved(step, request, context, "delayMs");
+        copyResolved(step, request, context, "delaySeconds");
+        copyResolved(step, request, context, "delayMinutes");
+        copyResolved(step, request, context, "delayHours");
+        copyResolved(step, request, context, "delay");
+        copyResolved(step, request, context, "until");
+        copyResolved(step, request, context, "date");
         return request;
+    }
+
+    private ObjectNode declaredVariables(JsonNode definition, ObjectNode context) {
+        ObjectNode vars = jsons.mapper().createObjectNode();
+        JsonNode declared = definition.path("variables");
+        if (declared.isObject()) {
+            JsonNode resolved = templates.resolvePreserving(declared, context);
+            if (resolved.isObject()) {
+                resolved.fields().forEachRemaining(entry -> vars.set(entry.getKey(), entry.getValue()));
+            }
+        }
+        return vars;
     }
 
     private void copyResolved(JsonNode step, ObjectNode request, JsonNode context, String field) {

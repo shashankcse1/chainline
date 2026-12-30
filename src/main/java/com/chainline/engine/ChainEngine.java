@@ -42,7 +42,7 @@ import org.springframework.stereotype.Service;
 
 @Service
 public class ChainEngine {
-    private static final Set<String> DB_KINDS = Set.of("mysql", "sqlserver", "snowflake", "database", "h2");
+    private static final Set<String> DB_KINDS = Set.of("mysql", "sqlserver", "snowflake", "oracle", "database", "h2");
     private static final Set<String> FILE_KINDS = Set.of("file", "sftp", "storage", "blob", "s3");
     private static final Set<String> JNDI_KINDS = Set.of("ad", "jndi", "ldap");
     private static final int MAX_SUBFLOW_DEPTH = 8;
@@ -222,7 +222,7 @@ public class ChainEngine {
         }
         String idempotencyKey = request.path("idempotencyKey").asText(null);
         if (idempotencyKey != null && !idempotencyKey.isBlank()) {
-            var existing = runs.findByIdempotencyKey(idempotencyKey);
+            var existing = runs.findByWorkflowIdAndIdempotencyKey(workflowId, idempotencyKey);
             if (existing.isPresent()) {
                 return toRunView(existing.get());
             }
@@ -358,19 +358,25 @@ public class ChainEngine {
     }
 
     public java.util.List<ObjectNode> listRuns(String workflowId, String status) {
+        return listRuns(workflowId, status, 100, 0);
+    }
+
+    public java.util.List<ObjectNode> listRuns(String workflowId, String status, int limit, int offset) {
         boolean hasWorkflow = workflowId != null && !workflowId.isBlank();
         boolean hasStatus = status != null && !status.isBlank();
         java.util.List<RunEntity> found;
         if (hasWorkflow && hasStatus) {
-            found = runs.findTop100ByWorkflowIdAndStatusOrderByStartedAtDesc(workflowId, status);
+            found = runs.findByWorkflowIdAndStatusOrderByStartedAtDesc(workflowId, status);
         } else if (hasWorkflow) {
-            found = runs.findTop100ByWorkflowIdOrderByStartedAtDesc(workflowId);
+            found = runs.findByWorkflowIdOrderByStartedAtDesc(workflowId);
         } else if (hasStatus) {
-            found = runs.findTop100ByStatusOrderByStartedAtDesc(status);
+            found = runs.findByStatusOrderByStartedAtDesc(status);
         } else {
-            found = runs.findTop100ByOrderByStartedAtDesc();
+            found = runs.findAllByOrderByStartedAtDesc();
         }
-        return found.stream().map(this::toRunView).toList();
+        int safeLimit = Math.max(1, Math.min(limit <= 0 ? 100 : limit, 100));
+        int safeOffset = Math.max(0, offset);
+        return found.stream().skip(safeOffset).limit(safeLimit).map(this::toRunView).toList();
     }
 
     private void execute(RunEntity run, WorkflowEntity workflow, boolean resume) {
@@ -387,6 +393,9 @@ public class ChainEngine {
         ObjectNode context = (ObjectNode) jsons.read(run.getContextJson());
         if (!context.has("steps")) {
             context.set("steps", jsons.mapper().createObjectNode());
+        }
+        if (!context.has("vars") || !context.get("vars").isObject()) {
+            context.set("vars", initialVariables(definition, context));
         }
         Exec exec = new Exec(run, workflow.getId(), definition, context, resume);
         long timeoutMs = definition.path("timeoutMs").asLong(0);
@@ -473,6 +482,8 @@ public class ChainEngine {
             case "serial" -> runSerial(exec, step, storedId, stepId, definition);
             case "workflow" -> runSubflow(exec, step, storedId, stepId);
             case "map" -> runMap(exec, step, storedId, stepId);
+            case "transform" -> runTransform(exec, step, storedId, stepId);
+            case "set" -> runSet(exec, step, storedId, stepId);
             case "paginate" -> runPaginate(exec, step, storedId, stepId, definition);
             case "poll" -> runPoll(exec, step, storedId, stepId, definition);
             case "try" -> runTry(exec, step, storedId, stepId, definition);
@@ -770,17 +781,75 @@ public class ChainEngine {
         return succeedControl(exec, storedId, stepId, step, output, started);
     }
 
-    private StepOutcome runDelay(Exec exec, JsonNode step, String storedId, String stepId) {
-        long delayMs = step.path("delayMs").asLong(step.path("ms").asLong(0));
+    private StepOutcome runSet(Exec exec, JsonNode step, String storedId, String stepId) {
+        JsonNode source = step.has("variables") ? step.get("variables") : step.get("value");
+        if (source == null || !source.isObject()) {
+            return fail(exec, storedId, "set step requires a variables object");
+        }
         Instant started = Instant.now();
-        audit.record("step.start", "step", storedId, exec.run.getId(), stepDetail(step, null, null, 0));
-        sleep(delayMs);
+        JsonNode resolvedStep = templates.resolve(step, exec.context);
+        JsonNode resolved = templates.resolve(source, exec.context);
+        audit.record("step.start", "step", storedId, exec.run.getId(), stepDetail(resolvedStep, null, null, 0));
+        ObjectNode vars = vars(exec.context);
+        resolved.fields().forEachRemaining(entry -> vars.set(entry.getKey(), entry.getValue()));
+        exec.context.set("vars", vars);
+        ObjectNode output = jsons.mapper().createObjectNode();
+        output.set("vars", vars.deepCopy());
+        return succeedControl(exec, storedId, stepId, resolvedStep, output, started);
+    }
+
+    private StepOutcome runDelay(Exec exec, JsonNode step, String storedId, String stepId) {
+        JsonNode resolved = templates.resolve(step, exec.context);
+        Instant started = Instant.now();
+        audit.record("step.start", "step", storedId, exec.run.getId(), stepDetail(resolved, null, null, 0));
+        long delayMs;
+        try {
+            delayMs = DelaySpec.delayMs(resolved, System.currentTimeMillis(), properties.getMaxDelayMs());
+        } catch (IllegalArgumentException ex) {
+            return fail(exec, storedId, ex.getMessage());
+        }
+        sleepDelay(exec, delayMs);
         if (timedOut(exec)) {
             return fail(exec, storedId, "Workflow timed out");
         }
         ObjectNode output = jsons.mapper().createObjectNode();
         output.put("delayedMs", delayMs);
-        return succeedControl(exec, storedId, stepId, step, output, started);
+        return succeedControl(exec, storedId, stepId, resolved, output, started);
+    }
+
+    private ObjectNode initialVariables(JsonNode definition, ObjectNode context) {
+        ObjectNode vars = jsons.mapper().createObjectNode();
+        JsonNode declared = definition.path("variables");
+        if (declared.isObject()) {
+            JsonNode resolved = templates.resolve(declared, context);
+            if (resolved.isObject()) {
+                resolved.fields().forEachRemaining(entry -> vars.set(entry.getKey(), entry.getValue()));
+            }
+        }
+        return vars;
+    }
+
+    private ObjectNode vars(ObjectNode context) {
+        if (context.has("vars") && context.get("vars").isObject()) {
+            return (ObjectNode) context.get("vars");
+        }
+        ObjectNode vars = jsons.mapper().createObjectNode();
+        context.set("vars", vars);
+        return vars;
+    }
+
+    private void sleepDelay(Exec exec, long delayMs) {
+        long deadline = System.currentTimeMillis() + Math.max(0, delayMs);
+        while (System.currentTimeMillis() < deadline) {
+            if (timedOut(exec)) {
+                return;
+            }
+            RunEntity latest = requireRun(exec.run.getId());
+            if (latest.isCancelRequested() || "cancelled".equals(latest.getStatus())) {
+                return;
+            }
+            sleep(Math.min(200, deadline - System.currentTimeMillis()));
+        }
     }
 
     private StepOutcome runWhile(Exec exec, JsonNode step, String storedId, String stepId, JsonNode definition) {
@@ -923,6 +992,23 @@ public class ChainEngine {
         Instant started = Instant.now();
         JsonNode resolvedStep = templates.resolve(step, exec.context);
         JsonNode mapped = templates.resolve(source, exec.context);
+        audit.record("step.start", "step", storedId, exec.run.getId(), stepDetail(resolvedStep, null, null, 0));
+        StepResult result = AssertionGuard.apply(resolvedStep, EmptyResultGuard.apply(resolvedStep, StepResult.ok(mapped), templates), templates);
+        if (!result.success()) {
+            saveStep(exec.run.getId(), storedId, "failed", 1, resolvedStep, result.output(), result.error(), started, Instant.now());
+            return fail(exec, storedId, result.error());
+        }
+        return succeedControl(exec, storedId, stepId, resolvedStep, result.output(), started);
+    }
+
+    private StepOutcome runTransform(Exec exec, JsonNode step, String storedId, String stepId) {
+        JsonNode source = step.has("value") ? step.get("value") : step.get("output");
+        if (source == null || source.isMissingNode()) {
+            return fail(exec, storedId, "transform step requires value");
+        }
+        Instant started = Instant.now();
+        JsonNode resolvedStep = templates.resolve(step, exec.context);
+        JsonNode mapped = TransformSupport.apply(templates.resolve(source, exec.context), resolvedStep, jsons.mapper());
         audit.record("step.start", "step", storedId, exec.run.getId(), stepDetail(resolvedStep, null, null, 0));
         StepResult result = AssertionGuard.apply(resolvedStep, EmptyResultGuard.apply(resolvedStep, StepResult.ok(mapped), templates), templates);
         if (!result.success()) {
@@ -1331,8 +1417,8 @@ public class ChainEngine {
             return restConnector.execute(config, step);
         }
         if (DB_KINDS.contains(type) || DB_KINDS.contains(connection.getKind())) {
-            if (!Set.of("mysql", "sqlserver", "snowflake", "h2").contains(connection.getKind())) {
-                return StepResult.fail("Database step requires a mysql, sqlserver, snowflake, or h2 connection", null);
+            if (!Set.of("mysql", "sqlserver", "snowflake", "oracle", "h2").contains(connection.getKind())) {
+                return StepResult.fail("Database step requires a mysql, sqlserver, snowflake, oracle, or h2 connection", null);
             }
             if (!type.isBlank() && !"database".equals(type) && !type.equals(connection.getKind())) {
                 return StepResult.fail("Step type " + type + " does not match connection kind " + connection.getKind(), null);
@@ -1829,6 +1915,9 @@ public class ChainEngine {
         }
         if ("delay".equals(type) || "waitms".equals(type)) {
             return "delay";
+        }
+        if ("set".equals(type) || "assign".equals(type) || "variables".equals(type)) {
+            return "set";
         }
         if ("while".equals(type) || step.has("while")) {
             return "while";

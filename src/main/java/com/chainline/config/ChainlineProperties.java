@@ -16,6 +16,7 @@ public class ChainlineProperties {
     private int threadPoolSize = 32;
     private boolean apiAuthEnabled = true;
     private String apiKey = "";
+    private long maxDelayMs = 86_400_000L;
 
     public String getConfigDir() {
         return configDir;
@@ -111,5 +112,13 @@ public class ChainlineProperties {
 
     public void setApiKey(String apiKey) {
         this.apiKey = apiKey;
+    }
+
+    public long getMaxDelayMs() {
+        return maxDelayMs;
+    }
+
+    public void setMaxDelayMs(long maxDelayMs) {
+        this.maxDelayMs = maxDelayMs;
     }
 }

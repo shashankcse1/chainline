@@ -136,7 +136,9 @@ public class JdbcConnector {
             sql.append("SELECT ").append(selectList);
         }
         sql.append(" FROM ").append(qualified).append(where.sql);
-        if (limit != null && !"sqlserver".equals(dialect)) {
+        if (limit != null && "oracle".equals(dialect)) {
+            sql.append(" FETCH FIRST ").append(Math.max(0, limit)).append(" ROWS ONLY");
+        } else if (limit != null && !"sqlserver".equals(dialect)) {
             sql.append(" LIMIT ").append(Math.max(0, limit));
         }
         return runQuery(connection, sql.toString(), where.params, timeoutSec);
@@ -286,6 +288,22 @@ public class JdbcConnector {
                     .toList();
             sql = "INSERT INTO " + qualified + " (" + columnSql + ") VALUES (" + marks + ")"
                     + (updates.isEmpty() ? "" : " ON DUPLICATE KEY UPDATE " + String.join(", ", updates));
+        } else if ("oracle".equals(dialect)) {
+            String sourceCols = String.join(", ", columns.stream()
+                    .map(column -> "? AS " + SqlIdentifiers.quote(dialect, column))
+                    .toList());
+            String on = String.join(" AND ", keys.stream()
+                    .map(key -> "target." + SqlIdentifiers.quote(dialect, key) + " = source." + SqlIdentifiers.quote(dialect, key))
+                    .toList());
+            String updates = String.join(", ", columns.stream()
+                    .filter(column -> !keys.contains(column))
+                    .map(column -> "target." + SqlIdentifiers.quote(dialect, column) + " = source." + SqlIdentifiers.quote(dialect, column))
+                    .toList());
+            sql = "MERGE INTO " + qualified + " target USING (SELECT " + sourceCols + " FROM DUAL) source ON (" + on + ")"
+                    + (updates.isBlank() ? "" : " WHEN MATCHED THEN UPDATE SET " + updates)
+                    + " WHEN NOT MATCHED THEN INSERT (" + columnSql + ") VALUES ("
+                    + String.join(", ", columns.stream().map(column -> "source." + SqlIdentifiers.quote(dialect, column)).toList())
+                    + ")";
         } else {
             String on = String.join(" AND ", keys.stream()
                     .map(key -> "target." + SqlIdentifiers.quote(dialect, key) + " = source." + SqlIdentifiers.quote(dialect, key))
@@ -543,6 +561,7 @@ public class JdbcConnector {
                 case "snowflake" -> snowflakeUrl(config, props);
                 case "h2" -> "jdbc:h2:mem:" + JdbcUrls.requireName(config.path("database").asText("chainline"), "database")
                         + ";MODE=MySQL;DB_CLOSE_DELAY=-1";
+                case "oracle" -> oracleUrl(config);
                 default -> throw new IllegalArgumentException("Unsupported database kind: " + dialect);
             };
         }
@@ -615,8 +634,19 @@ public class JdbcConnector {
         return "jdbc:snowflake://" + host + "/";
     }
 
+    private String oracleUrl(JsonNode config) {
+        String host = JdbcUrls.requireHost(required(config, "host"));
+        int port = config.path("port").asInt(1521);
+        if (config.hasNonNull("sid")) {
+            String sid = JdbcUrls.requireName(config.path("sid").asText(), "sid");
+            return "jdbc:oracle:thin:@" + host + ":" + port + ":" + sid;
+        }
+        String service = JdbcUrls.requireName(required(config, "service"), "service");
+        return "jdbc:oracle:thin:@//" + host + ":" + port + "/" + service;
+    }
+
     private String validationSql(String dialect) {
-        return "sqlserver".equals(dialect) ? "SELECT 1" : "SELECT 1";
+        return "oracle".equals(dialect) ? "SELECT 1 FROM DUAL" : "SELECT 1";
     }
 
     private String normalizeKind(String kind) {
@@ -626,6 +656,7 @@ public class JdbcConnector {
             case "sqlserver", "mssql", "sql_server" -> "sqlserver";
             case "snowflake" -> "snowflake";
             case "h2" -> "h2";
+            case "oracle", "ora" -> "oracle";
             default -> throw new IllegalArgumentException("Unsupported database kind: " + kind);
         };
     }

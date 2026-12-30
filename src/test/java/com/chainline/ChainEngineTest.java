@@ -284,6 +284,7 @@ class ChainEngineTest {
                   "id": "flow-child",
                   "name": "Flow child",
                   "definition": {
+                    "trigger": { "webhook": { "auth": { "type": "none" } } },
                     "resilience": { "maxAttempts": 1 },
                     "steps": [
                       {
@@ -554,6 +555,7 @@ class ChainEngineTest {
                   "id": "response-chain",
                   "name": "Response chain",
                   "definition": {
+                    "trigger": { "webhook": { "auth": { "type": "none" } } },
                     "resilience": { "maxAttempts": 1, "backoffMs": 10 },
                     "response": {
                       "httpStatus": 200,
@@ -1568,6 +1570,38 @@ class ChainEngineTest {
         JsonNode jwt = post("/api/workflows/jwt-auth-chain/runs", "{ \"action\": \"start\", \"input\": {} }");
         assertEquals("succeeded", jwt.path("status").asText(), jwt.toString());
         assertEquals("jwt-access", jwt.path("context").path("steps").path("secure").path("body").path("access").asText());
+    }
+
+    @Test
+    void localVariablesAndUnitDelays() throws Exception {
+        post("/api/workflows", """
+                {
+                  "id": "vars-and-delay",
+                  "definition": {
+                    "variables": { "region": "east", "pause": "200ms" },
+                    "steps": [
+                      {
+                        "id": "remember",
+                        "type": "set",
+                        "variables": { "orderId": "{{input.orderId}}", "label": "{{vars.region}}" }
+                      },
+                      { "id": "pause", "type": "delay", "delay": "{{vars.pause}}" },
+                      {
+                        "id": "shape",
+                        "type": "map",
+                        "value": { "orderId": "{{vars.orderId}}", "label": "{{vars.label}}" }
+                      }
+                    ]
+                  }
+                }
+                """);
+        JsonNode run = post("/api/workflows/vars-and-delay/runs", """
+                { "action": "start", "input": { "orderId": "1001" } }
+                """);
+        assertEquals("succeeded", run.path("status").asText(), run.toString());
+        assertEquals("1001", run.path("context").path("vars").path("orderId").asText());
+        assertEquals("east", run.path("context").path("steps").path("shape").path("label").asText());
+        assertEquals(200, run.path("context").path("steps").path("pause").path("delayedMs").asInt());
     }
 
     private JsonNode waitForStatus(String runId, String status) throws Exception {

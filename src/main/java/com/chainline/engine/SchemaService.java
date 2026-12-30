@@ -72,6 +72,7 @@ public class SchemaService {
         templates.put("input", "{{input.orderId}}");
         templates.put("step", "{{steps.fetchOrder.body.customerId}}");
         templates.put("item", "{{item.id}} or {{<as>.id}} inside forEach");
+        templates.put("vars", "{{vars.orderId}}");
         templates.put("dryRun", "Unresolved tokens stay visible in a dry-run plan");
         return templates;
     }
@@ -82,6 +83,7 @@ public class SchemaService {
         kinds.add(kind("mysql", "host, database, username", "MySQL queries and table writes"));
         kinds.add(kind("sqlserver", "host, database, username", "SQL Server queries and table writes"));
         kinds.add(kind("snowflake", "account, username", "Snowflake queries"));
+        kinds.add(kind("oracle", "host, service or sid, username", "Oracle queries and table writes"));
         kinds.add(kind("h2", "jdbcUrl or host, username", "Local H2 queries"));
         kinds.add(kind("script", "runtime", "bash or powershell runtime for script steps"));
         kinds.add(kind("ad", "host, baseDn, bindDn", "Active Directory over JNDI"));
@@ -126,6 +128,9 @@ public class SchemaService {
         types.add(step("wait", "id", "Pause until a callback"));
         types.add(step("transaction", "connectionId, steps", "Run database steps in one transaction"));
         types.add(step("map", "value", "Shape a value without an external call"));
+        types.add(step("transform", "value", "Pick, omit, rename, or default fields on a value"));
+        types.add(step("set", "variables", "Write local variables onto the run"));
+        types.add(step("delay", "delayMs, delaySeconds, delayMinutes, delayHours, delay, or until", "Wait for a duration or until a date"));
         return types;
     }
 

@@ -4,6 +4,7 @@
     "name": "Fulfill order",
     "description": "REST lookup, script transform, then REST create. Later steps read earlier outputs.",
     "definition": {
+      "trigger": { "webhook": { "auth": { "type": "none" } } },
       "resilience": {
         "timeoutMs": 8000,
         "maxAttempts": 3,

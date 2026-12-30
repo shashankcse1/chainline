@@ -1,7 +1,6 @@
 package com.chainline.api;
 
 import com.chainline.engine.CatalogService;
-import com.chainline.store.ScriptEntity;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.List;
@@ -27,32 +26,38 @@ public class ScriptController {
     }
 
     @GetMapping
-    public List<ScriptEntity> list() {
+    public List<ObjectNode> list() {
         return catalog.listScripts();
     }
 
     @GetMapping("/{id}")
-    public ScriptEntity get(@PathVariable String id) {
-        return catalog.requireScript(id);
+    public ObjectNode get(@PathVariable String id) {
+        return catalog.getScript(id);
     }
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    public ScriptEntity create(@RequestBody JsonNode body) {
+    public ObjectNode create(@RequestBody JsonNode body) {
         return catalog.saveScript(body, true);
     }
 
     @PutMapping("/{id}")
-    public ScriptEntity update(@PathVariable String id, @RequestBody JsonNode body) {
-        if (body instanceof ObjectNode object) {
-            object.put("id", id);
-        }
-        return catalog.saveScript(body, false);
+    public ObjectNode update(@PathVariable String id, @RequestBody JsonNode body) {
+        ObjectNode object = requireObject(body);
+        object.put("id", id);
+        return catalog.saveScript(object, false);
     }
 
     @DeleteMapping("/{id}")
     public Map<String, String> delete(@PathVariable String id) {
         catalog.deleteScript(id);
         return Map.of("deleted", id);
+    }
+
+    private static ObjectNode requireObject(JsonNode body) {
+        if (body instanceof ObjectNode object) {
+            return object;
+        }
+        throw new ApiException(400, "Request body must be an object");
     }
 }
