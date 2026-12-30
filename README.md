@@ -89,7 +89,7 @@ Config files can be JSON or YAML: `connections.json`, `scripts.json`, `workflows
 
 ## Operator console
 
-The Angular console manages connections, scripts, and workflows, then starts, pauses, resumes, and inspects runs. A workflow page shows the step orchestration, the auto-retry settings, and recent runs with the failed step. A run page highlights the failed step, the attempt count, and each retry. Connection Test and Dry run write their result under the connections table, so scroll down if the table is long.
+The Angular console manages connections, scripts, and workflows, then starts, pauses, resumes, and inspects runs. A workflow page shows the step orchestration, the auto-retry settings, and recent runs with the failed step. A run page highlights the failed step, the attempt count, and each retry. The Failures page is a daily dashboard: failure counts by day, plus each failure reason with the failed step, workflow, and recent run ids. Connection Test and Dry run write their result under the connections table, so scroll down if the table is long.
 
 ```bash
 cd ui
@@ -2186,6 +2186,15 @@ curl -s -X POST http://127.0.0.1:43147/mock/gate/close
 curl -s -X POST http://127.0.0.1:43147/mock/gate/open
 ```
 
+## Daily failure dashboard
+
+`GET /api/dashboard/daily-failures` counts runs whose status is still `failed`. Each day lists the failure reason, failed step, workflow, and up to five run ids. `days` defaults to 14 and cannot exceed 90. `zone` defaults to `UTC`. The console Failures page sends the browser time zone.
+
+```bash
+curl -s "http://127.0.0.1:43147/api/dashboard/daily-failures?days=14&zone=America/New_York" \
+  -H "Authorization: Bearer $(cat ./data/api-key)"
+```
+
 ## Audit and secret trimming
 
 Every run writes an audit trail and to the application log. Set `CHAINLINE_AUDIT_JDBC_URL`, `CHAINLINE_AUDIT_USERNAME`, and `CHAINLINE_AUDIT_PASSWORD` to store audit events in MySQL. When that URL is empty, audit events stay in the local H2 database so tests and a laptop run still work. Read it with:
@@ -2321,6 +2330,7 @@ Every `/api` call except `/api/hooks/{workflowId}` needs `Authorization: Bearer 
 | POST | `/api/workflows/{id}/dry-run` | Plan a run without calling connectors or storing a run |
 | POST | `/api/workflows/{id}/runs` | Start, pause, resume, or cancel a run from the body. `"dryRun": true` returns a plan. A workflow `response` can replace the body and set the HTTP status |
 | POST | `/api/hooks/{workflowId}` | Start a run from a webhook body. Uses the same `response` mapping. Requires webhook auth unless the workflow sets `auth.type` to `none`. Does not use the management API key |
+| GET | `/api/dashboard/daily-failures` | Daily failed-run counts and failure reasons. Optional `days` (1 to 90, default 14) and `zone` (default `UTC`) |
 | GET | `/api/runs` | Recent runs. Optional `workflowId`, `status`, `limit`, and `offset` |
 | GET | `/api/runs/{id}` | Run state, checkpoints, and step output |
 | POST | `/api/runs` | Pause, resume, callback, or cancel a run from the body |

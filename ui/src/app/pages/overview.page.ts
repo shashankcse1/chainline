@@ -24,6 +24,7 @@ interface RunRow {
           <div class="stat"><span class="muted">Connections</span><strong>{{ connections() }}</strong></div>
           <div class="stat"><span class="muted">Workflows</span><strong>{{ workflows() }}</strong></div>
           <div class="stat"><span class="muted">Recent runs</span><strong>{{ runs().length }}</strong></div>
+          <div class="stat"><span class="muted">Failures today</span><strong>{{ failuresToday() }}</strong></div>
         </div>
       }
     </section>
@@ -31,7 +32,10 @@ interface RunRow {
     <section class="panel">
       <div class="row" style="justify-content: space-between">
         <h2>Latest runs</h2>
-        <a routerLink="/runs">Open runs</a>
+        <span class="row">
+          <a routerLink="/failures">Open failures</a>
+          <a routerLink="/runs">Open runs</a>
+        </span>
       </div>
       @if (loadError()) {
         <p class="muted">Recent runs stay hidden until the management API accepts the key.</p>
@@ -63,6 +67,7 @@ export class OverviewPage implements OnInit {
   readonly connections = signal(0);
   readonly workflows = signal(0);
   readonly runs = signal<RunRow[]>([]);
+  readonly failuresToday = signal(0);
 
   ngOnInit(): void {
     this.api.get<{ status: string }>('/health').subscribe({
@@ -76,6 +81,13 @@ export class OverviewPage implements OnInit {
     this.api.get<unknown[]>('/api/workflows').subscribe({
       next: (rows) => this.workflows.set(rows.length),
       error: (err: Error) => this.fail(err),
+    });
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    this.api.get<{ daily: Array<{ date: string; failures: number }> }>(
+      `/api/dashboard/daily-failures?days=1&zone=${encodeURIComponent(zone)}`,
+    ).subscribe({
+      next: (body) => this.failuresToday.set(body.daily?.[0]?.failures ?? 0),
+      error: () => this.failuresToday.set(0),
     });
     this.api.get<RunRow[]>('/api/runs').subscribe({
       next: (rows) => {

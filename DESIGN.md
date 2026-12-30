@@ -2,7 +2,7 @@
 
 Chainline is a Java 21 Spring Boot service that runs configuration-defined integration chains. A caller saves connections, scripts, and workflows as JSON or YAML. The engine then runs those workflows with no application code for each new chain.
 
-The service listens on port `43147`. Runtime state is an H2 file at `./data/chainline`. Sample catalog files load from `./config` on startup when an id is not already stored. The same process also runs as a single Kubernetes replica, with `/app/data` on a persistent volume and the API key supplied by the `chainline` secret. The Angular operator console is served from that process. Locally it also runs on port `43148` and proxies `/api`, `/health`, and `/mock` to `43147`. The console saves the API key in the browser session, then manages connections, scripts, and workflows. A workflow page sets the number of tries and the retry gap. A failed run page names `failedStepId` and highlights that step.
+The service listens on port `43147`. Runtime state is an H2 file at `./data/chainline`. Sample catalog files load from `./config` on startup when an id is not already stored. The same process also runs as a single Kubernetes replica, with `/app/data` on a persistent volume and the API key supplied by the `chainline` secret. The Angular operator console is served from that process. Locally it also runs on port `43148` and proxies `/api`, `/health`, and `/mock` to `43147`. The console saves the API key in the browser session, then manages connections, scripts, and workflows. A workflow page sets the number of tries and the retry gap. A failed run page names `failedStepId` and highlights that step. The Failures page groups failed runs by day and by reason, failed step, and workflow.
 
 ## 1. Purpose
 
@@ -526,6 +526,7 @@ The engine keeps the full checkpoint, including secrets, in D2. Reads returned t
 | POST | `/api/hooks/{workflowId}` | Webhook auth required unless type is none | Start a run from a webhook body |
 | POST | `/api/connections/test` | API key | Test an unsaved connection |
 | POST | `/api/connections/{id}/dry-run` | API key | Plan a connection check without calling it |
+| GET | `/api/dashboard/daily-failures` | API key | Daily failure counts and reasons. Optional `days` and `zone` |
 | GET | `/api/runs` | API key | Runs filtered by `workflowId`, `status`, `limit`, and `offset`. The default page is 100 |
 | GET | `/api/runs/{id}` | API key | Run state, `failedStepId`, and step checkpoints |
 | POST | `/api/runs` | API key | Pause, resume, callback, or cancel |

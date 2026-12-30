@@ -1,5 +1,6 @@
 import { Routes } from '@angular/router';
 import { AuditPage } from './pages/audit.page';
+import { FailuresPage } from './pages/failures.page';
 import { ConnectionsPage } from './pages/connections.page';
 import { OverviewPage } from './pages/overview.page';
 import { RunDetailPage } from './pages/run-detail.page';
@@ -16,6 +17,7 @@ export const routes: Routes = [
   { path: 'workflows/:id', component: WorkflowDetailPage },
   { path: 'runs', component: RunsPage },
   { path: 'runs/:id', component: RunDetailPage },
+  { path: 'failures', component: FailuresPage },
   { path: 'audit', component: AuditPage },
   { path: '**', redirectTo: '' },
 ];

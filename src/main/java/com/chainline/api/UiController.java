@@ -13,6 +13,7 @@ public class UiController {
         "/workflows/{id}",
         "/runs",
         "/runs/{id}",
+        "/failures",
         "/audit"
     })
     public String index() {
