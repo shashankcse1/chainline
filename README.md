@@ -63,8 +63,9 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 - Checkpoints after every successful step
 - Pause, resume, and cancel from the request body
 - Resume of a paused or failed run that continues from the checkpoint and skips steps that already succeeded
+- Retrigger of a successful run, which starts a new run with the stored input
 - Retries with backoff, timeouts, and a per-connection circuit breaker
-- An audit log for configuration changes, runs, step input and output, retries, pauses, resumes, and compensation, with secrets trimmed
+- An audit log for configuration changes, runs, step input and output, retries, pauses, resumes, retriggers, and compensation, with secrets trimmed
 
 ## Run locally
 
@@ -89,7 +90,7 @@ Config files can be JSON or YAML: `connections.json`, `scripts.json`, `workflows
 
 ## Operator console
 
-The Angular console manages connections, scripts, and workflows, then starts, pauses, resumes, and inspects runs. A workflow page shows the step orchestration, the auto-retry settings, and recent runs with the failed step. A run page highlights the failed step, the attempt count, and each retry. Each step also shows the resolved endpoint and the payload that was passed, with secrets redacted. The Failures page is a daily dashboard: failure counts by day, plus each failure reason with the failed step, workflow, and recent run ids. Connection Test and Dry run write their result under the connections table, so scroll down if the table is long.
+The Angular console manages connections, scripts, and workflows, then starts, pauses, resumes, retriggers, and inspects runs. A workflow page shows the step orchestration, the auto-retry settings, and recent runs with the failed step. A run page highlights the failed step, the attempt count, and each retry. Each step also shows the resolved endpoint and the payload that was passed, with secrets redacted. A successful run page has Retrigger, which starts a new run of the same workflow with the same input. The Failures page is a daily dashboard: failure counts by day, plus each failure reason with the failed step, workflow, and recent run ids. Connection Test and Dry run write their result under the connections table, so scroll down if the table is long.
 
 ```bash
 cd ui
@@ -2080,6 +2081,28 @@ Set `"continueOnError": true` to store the failed output and continue with the n
 
 A start request can include `"idempotencyKey": "order-1001"`. A second start with the same key returns the existing run.
 
+## Retrigger a successful run
+
+A successful run stays finished. Resume continues a failed or paused run from its checkpoint. To run the same work again, retrigger the successful run or start the workflow again with the same input. That creates a new run and executes every step.
+
+```bash
+curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
+  -d '{ "action": "start", "input": { "orderId": "1001" } }'
+```
+
+Omit `idempotencyKey`, or send a new one. Repeating the key from the successful run returns that original run. A webhook on the same workflow also starts a new run.
+
+The console Retrigger button posts `action: retrigger` for that run. The same action is available on the API. It reads the stored input, including secrets that the run view redacts, and starts a new run. The response is the new run view. A workflow caller `response` applies to start and resume. Retrigger is allowed for a succeeded run. Other statuses return 409. Sending the successful run's own idempotency key also returns 409.
+
+```bash
+curl -s http://127.0.0.1:43147/api/runs/<runId> \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
+  -d '{ "action": "retrigger" }'
+```
+
 ## Pause and resume
 
 Pause and resume are request-body actions. Put `action` in the JSON body.
@@ -2158,7 +2181,7 @@ curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
 
 | Body | Where to POST | Result |
 | --- | --- | --- |
-| `{ "action": "start", "input": { ... } }` | `/api/workflows/{workflowId}/runs` | Starts a new run |
+| `{ "action": "start", "input": { ... } }` | `/api/workflows/{workflowId}/runs` | Starts a new run. Use this to run a successful workflow again with the same input |
 | `{ "action": "start", "async": true, "input": { ... } }` | `/api/workflows/{workflowId}/runs` | Starts a run and returns immediately |
 | `{ "orderId": "1001" }` | `/api/hooks/{workflowId}` | Starts a run from a webhook body |
 | `{ "action": "pause" }` | `/api/runs/{runId}` | Pauses that run after the current step |
@@ -2166,6 +2189,8 @@ curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
 | `{ "action": "resume" }` | `/api/runs/{runId}` | Resumes a paused or failed run |
 | `{ "action": "resume", "runId": "<runId>" }` | `/api/runs` or `/api/workflows/{workflowId}/runs` | Resumes the run named in the body |
 | `{ "action": "resume", "async": true }` | `/api/runs/{runId}` | Resumes and returns immediately |
+| `{ "action": "retrigger" }` | `/api/runs/{runId}` | Starts a new run from a succeeded run's stored input |
+| `{ "action": "retrigger", "runId": "<runId>" }` | `/api/runs` or `/api/workflows/{workflowId}/runs` | Retriggers the succeeded run named in the body |
 | `{ "action": "callback", "payload": { ... } }` | `/api/runs/{runId}` | Stores the callback on a paused `wait` step and resumes |
 | `{ "action": "cancel" }` | `/api/runs/{runId}` | Cancels a running or paused run after the current step |
 | `{ "action": "start", "input": { ... } }` | `/api/workflows/{workflowId}/runs` | If the workflow has `response`, returns that mapped body |
@@ -2328,12 +2353,12 @@ Every `/api` call except `/api/hooks/{workflowId}` needs `Authorization: Bearer 
 | POST | `/api/workflows/validate` | Validate a definition without saving it |
 | POST | `/api/workflows/{id}/validate` | Validate a saved workflow, including referenced ids |
 | POST | `/api/workflows/{id}/dry-run` | Plan a run without calling connectors or storing a run |
-| POST | `/api/workflows/{id}/runs` | Start, pause, resume, or cancel a run from the body. `"dryRun": true` returns a plan. A workflow `response` can replace the body and set the HTTP status |
+| POST | `/api/workflows/{id}/runs` | Start, pause, resume, retrigger, or cancel a run from the body. `"dryRun": true` returns a plan. A workflow `response` can replace the body and set the HTTP status, except for pause, cancel, and retrigger |
 | POST | `/api/hooks/{workflowId}` | Start a run from a webhook body. Uses the same `response` mapping. Requires webhook auth unless the workflow sets `auth.type` to `none`. Does not use the management API key |
 | GET | `/api/dashboard/daily-failures` | Daily failed-run counts and failure reasons. Optional `days` (1 to 90, default 14) and `zone` (default `UTC`) |
 | GET | `/api/runs` | Recent runs. Optional `workflowId`, `status`, `limit`, and `offset` |
 | GET | `/api/runs/{id}` | Run state, checkpoints, resolved step input, and step output |
-| POST | `/api/runs` | Pause, resume, callback, or cancel a run from the body |
-| POST | `/api/runs/{id}` | Pause, resume, callback, or cancel that run from the body |
+| POST | `/api/runs` | Pause, resume, callback, retrigger, or cancel a run from the body |
+| POST | `/api/runs/{id}` | Pause, resume, callback, retrigger, or cancel that run from the body |
 | GET | `/api/audit` | Recent audit events. Optional `limit` and `offset` |
 | GET | `/api/audit/runs/{runId}` | Audit events for one run |

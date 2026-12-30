@@ -13,6 +13,7 @@ import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 
@@ -98,6 +99,86 @@ class ChainEngineTest {
         assertEquals("succeeded", resumed.path("status").asText());
         assertEquals("open", resumed.path("context").path("steps").path("gate").path("body").path("status").asText());
         assertTrue(resumed.path("steps").size() >= 3);
+    }
+
+    @Test
+    void retriggersASucceededRunAsANewRun() throws Exception {
+        post("/api/connections", """
+                {
+                  "id": "retrigger-mock",
+                  "name": "Retrigger mock",
+                  "kind": "rest",
+                  "config": { "baseUrl": "http://127.0.0.1:%d", "auth": { "type": "none" } }
+                }
+                """.formatted(port));
+        post("/api/workflows", """
+                {
+                  "id": "retrigger-chain",
+                  "name": "Retrigger chain",
+                  "definition": {
+                    "resilience": { "maxAttempts": 1, "backoffMs": 10 },
+                    "steps": [
+                      {
+                        "id": "fetchOrder",
+                        "type": "rest",
+                        "connectionId": "retrigger-mock",
+                        "method": "GET",
+                        "path": "/mock/orders/{{input.orderId}}"
+                      }
+                    ]
+                  }
+                }
+                """);
+
+        JsonNode first = post("/api/workflows/retrigger-chain/runs", """
+                { "action": "start", "idempotencyKey": "retrigger-1001", "input": { "orderId": "1001" } }
+                """);
+        assertEquals("succeeded", first.path("status").asText(), first.toString());
+        String firstId = first.path("id").asText();
+
+        JsonNode again = post("/api/runs/" + firstId, "{ \"action\": \"retrigger\" }");
+        assertEquals("succeeded", again.path("status").asText(), again.toString());
+        assertTrue(!firstId.equals(again.path("id").asText()), again.toString());
+        assertEquals("1001", again.path("input").path("orderId").asText());
+        assertEquals("1001", again.path("context").path("steps").path("fetchOrder").path("body").path("id").asText());
+
+        JsonNode original = mapper.readTree(rest.getForObject("/api/runs/" + firstId, String.class));
+        assertEquals("succeeded", original.path("status").asText());
+
+        ResponseEntity<String> resume = postEntity("/api/runs/" + firstId, "{ \"action\": \"resume\" }");
+        assertEquals(HttpStatus.CONFLICT, resume.getStatusCode());
+        assertTrue(resume.getBody() != null && resume.getBody().contains("Only failed or paused runs can be resumed"));
+
+        ResponseEntity<String> sameKey = postEntity("/api/runs/" + firstId, """
+                { "action": "retrigger", "idempotencyKey": "retrigger-1001" }
+                """);
+        assertEquals(HttpStatus.CONFLICT, sameKey.getStatusCode());
+
+        post("/mock/gate/close", "{}");
+        post("/api/workflows", """
+                {
+                  "id": "retrigger-failed",
+                  "name": "Retrigger failed",
+                  "definition": {
+                    "resilience": { "maxAttempts": 1, "backoffMs": 10 },
+                    "steps": [
+                      {
+                        "id": "gate",
+                        "type": "rest",
+                        "connectionId": "retrigger-mock",
+                        "method": "GET",
+                        "path": "/mock/gate"
+                      }
+                    ]
+                  }
+                }
+                """);
+        JsonNode failed = post("/api/workflows/retrigger-failed/runs", "{ \"action\": \"start\", \"input\": {} }");
+        assertEquals("failed", failed.path("status").asText(), failed.toString());
+        ResponseEntity<String> failedRetrigger = postEntity(
+                "/api/runs/" + failed.path("id").asText(), "{ \"action\": \"retrigger\" }");
+        assertEquals(HttpStatus.CONFLICT, failedRetrigger.getStatusCode());
+        post("/mock/gate/open", "{}");
     }
 
     @Test

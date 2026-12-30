@@ -40,6 +40,7 @@ public class SchemaService {
         loop.add("POST /api/workflows/{id}/dry-run with the run input");
         loop.add("POST /api/workflows/{id}/runs with action start and an idempotencyKey");
         loop.add("GET /api/runs/{id} until status is succeeded, failed, paused, or cancelled");
+        loop.add("POST /api/runs/{id} with action retrigger to start a new run from a succeeded run");
         loop.add("GET /api/audit/runs/{id} for the redacted trail");
         loop.add("GET /api/dashboard/daily-failures for daily failure counts and reasons");
         return loop;
@@ -146,6 +147,7 @@ public class SchemaService {
     private ObjectNode runControl() {
         ObjectNode control = mapper.createObjectNode();
         control.put("start", "POST /api/workflows/{id}/runs { action, input, idempotencyKey, async, dryRun }");
+        control.put("retrigger", "POST /api/runs/{id} { action: retrigger } starts a new run from a succeeded run");
         control.put("webhook", "POST /api/hooks/{workflowId}");
         control.put("validate", "POST /api/workflows/validate or POST /api/workflows/{id}/validate");
         control.put("dryRun", "POST /api/workflows/{id}/dry-run");

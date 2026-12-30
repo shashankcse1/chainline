@@ -134,16 +134,16 @@ public class ChainEngine {
         }
         ObjectNode runView = switch (action) {
             case "start" -> start(workflowId, request);
-            case "pause", "resume", "cancel" -> {
+            case "pause", "resume", "cancel", "retrigger" -> {
                 String runId = request.path("runId").asText(null);
                 if (runId == null || runId.isBlank()) {
                     throw new ApiException(400, "runId is required in the body for " + action);
                 }
                 yield control(request);
             }
-            default -> throw new ApiException(400, "action must be start, pause, resume, or cancel");
+            default -> throw new ApiException(400, "action must be start, pause, resume, retrigger, or cancel");
         };
-        if ("pause".equals(action) || "cancel".equals(action)) {
+        if ("pause".equals(action) || "cancel".equals(action) || "retrigger".equals(action)) {
             return WorkflowResponse.runView(runView);
         }
         return callerResponse(workflowId, runView);
@@ -197,7 +197,8 @@ public class ChainEngine {
             case "resume" -> resume(runId, request);
             case "callback" -> callback(runId, request);
             case "cancel" -> cancel(runId);
-            default -> throw new ApiException(400, "action must be pause, resume, callback, or cancel");
+            case "retrigger" -> retrigger(runId, request);
+            default -> throw new ApiException(400, "action must be pause, resume, callback, retrigger, or cancel");
         };
     }
 
@@ -323,6 +324,35 @@ public class ChainEngine {
                 "currentStepId", String.valueOf(run.getCurrentStepId())));
         boolean async = request != null && request.path("async").asBoolean(false);
         return launch(run, workflow, true, async);
+    }
+
+    public ObjectNode retrigger(String runId, JsonNode request) {
+        RunEntity run = requireRun(runId);
+        if (!"succeeded".equals(run.getStatus())) {
+            throw new ApiException(409, "Only a succeeded run can be retriggered");
+        }
+        ObjectNode startRequest = jsons.mapper().createObjectNode();
+        startRequest.put("action", "start");
+        startRequest.set("input", jsons.read(run.getInputJson()));
+        if (request != null && request.has("async")) {
+            startRequest.set("async", request.get("async"));
+        }
+        if (request != null && request.has("idempotencyKey")) {
+            String key = request.path("idempotencyKey").asText("");
+            if (!key.isBlank() && key.equals(run.getIdempotencyKey())) {
+                throw new ApiException(409, "Retrigger needs a new idempotency key");
+            }
+            if (!key.isBlank()) {
+                startRequest.put("idempotencyKey", key);
+            }
+        }
+        ObjectNode started = start(run.getWorkflowId(), startRequest);
+        ObjectNode detail = jsons.mapper().createObjectNode();
+        detail.put("workflowId", run.getWorkflowId());
+        detail.put("sourceRunId", run.getId());
+        detail.put("runId", started.path("id").asText());
+        audit.record("run.retrigger", "run", started.path("id").asText(), started.path("id").asText(), detail);
+        return started;
     }
 
     private ObjectNode launch(RunEntity run, WorkflowEntity workflow, boolean resume, boolean async) {

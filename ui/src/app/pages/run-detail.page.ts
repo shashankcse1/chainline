@@ -1,6 +1,6 @@
 import { Component, OnInit, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { ActivatedRoute, RouterLink } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { ApiService } from '../api.service';
 
 interface StepView {
@@ -45,7 +45,7 @@ interface AuditRow {
     } @else {
       <section class="panel">
         <h2>{{ run()!.id }}</h2>
-        <p>
+        <p class="run-meta">
           <a [routerLink]="['/workflows', run()!.workflowId]">{{ run()!.workflowId }}</a>
           <span class="status" [class]="run()!.status">{{ run()!.status }}</span>
         </p>
@@ -61,8 +61,17 @@ interface AuditRow {
           <button class="secondary" type="button" (click)="control('pause')">Pause</button>
           <button class="secondary" type="button" (click)="control('resume')">Resume</button>
           <button class="danger" type="button" (click)="control('cancel')">Cancel</button>
+          @if (run()!.status === 'succeeded') {
+            <button type="button" (click)="retrigger()">Retrigger</button>
+          }
           <button class="secondary" type="button" (click)="reload()">Refresh</button>
         </div>
+        @if (run()!.status === 'succeeded') {
+          <p class="muted">Retrigger starts a new run of this workflow with the stored input.</p>
+        }
+        @if (retriggerError()) {
+          <p class="banner error">{{ retriggerError() }}</p>
+        }
       </section>
 
       <section class="panel">
@@ -129,6 +138,7 @@ interface AuditRow {
     }
   `,
   styles: [`
+    .run-meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .step-list { display: grid; gap: 14px; }
     .step-card { border: 1px solid #eee7db; border-radius: 12px; padding: 12px; }
     .step-card p { margin: 10px 0 6px; }
@@ -141,9 +151,11 @@ interface AuditRow {
 export class RunDetailPage implements OnInit {
   private readonly api = inject(ApiService);
   private readonly route = inject(ActivatedRoute);
+  private readonly router = inject(Router);
   readonly run = signal<RunView | null>(null);
   readonly retries = signal<AuditRow[]>([]);
   readonly loading = signal(true);
+  readonly retriggerError = signal('');
   private readonly baseUrls = signal<Record<string, string>>({});
   callback = '{\n  "ticket": "cb-9"\n}';
 
@@ -174,6 +186,22 @@ export class RunDetailPage implements OnInit {
         });
       },
       error: () => this.loading.set(false),
+    });
+  }
+
+  retrigger(): void {
+    const run = this.run();
+    if (!run || run.status !== 'succeeded') return;
+    this.retriggerError.set('');
+    this.api.post<{ id?: string }>(`/api/runs/${run.id}`, { action: 'retrigger' }).subscribe({
+      next: (started) => {
+        if (started?.id) {
+          void this.router.navigate(['/runs', started.id]).then(() => this.reload());
+        } else {
+          this.retriggerError.set('Retrigger did not return a new run id.');
+        }
+      },
+      error: (err: Error) => this.retriggerError.set(err.message),
     });
   }
 

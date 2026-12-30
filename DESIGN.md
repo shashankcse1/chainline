@@ -2,13 +2,13 @@
 
 Chainline is a Java 21 Spring Boot service that runs configuration-defined integration chains. A caller saves connections, scripts, and workflows as JSON or YAML. The engine then runs those workflows with no application code for each new chain.
 
-The service listens on port `43147`. Runtime state is an H2 file at `./data/chainline`. Sample catalog files load from `./config` on startup when an id is not already stored. The same process also runs as a single Kubernetes replica, with `/app/data` on a persistent volume and the API key supplied by the `chainline` secret. The Angular operator console is served from that process. Locally it also runs on port `43148` and proxies `/api`, `/health`, and `/mock` to `43147`. The console saves the API key in the browser session, then manages connections, scripts, and workflows. A workflow page sets the number of tries and the retry gap. A failed run page names `failedStepId` and highlights that step. Each step shows the resolved endpoint and payload from the stored step input. The Failures page groups failed runs by day and by reason, failed step, and workflow.
+The service listens on port `43147`. Runtime state is an H2 file at `./data/chainline`. Sample catalog files load from `./config` on startup when an id is not already stored. The same process also runs as a single Kubernetes replica, with `/app/data` on a persistent volume and the API key supplied by the `chainline` secret. The Angular operator console is served from that process. Locally it also runs on port `43148` and proxies `/api`, `/health`, and `/mock` to `43147`. The console saves the API key in the browser session, then manages connections, scripts, and workflows. A workflow page sets the number of tries and the retry gap. A failed run page names `failedStepId` and highlights that step. A successful run page can retrigger the workflow with the stored input. Each step shows the resolved endpoint and payload from the stored step input. The Failures page groups failed runs by day and by reason, failed step, and workflow.
 
 ## 1. Purpose
 
 A workflow is an ordered set of steps. Each step can call REST, GraphQL, SOAP, MySQL, SQL Server, Snowflake, Oracle, H2, Active Directory over JNDI, a saved bash or PowerShell script, a local file, SFTP, or object storage. Later steps read the run input, local variables, or any earlier step output through templates such as `{{input.orderId}}`, `{{vars.region}}`, and `{{steps.fetchOrder.body.customerId}}`.
 
-The service also owns run control: start, pause, resume, cancel, and callback. It records an audit trail and returns either the run view or a caller-defined response.
+The service also owns run control: start, pause, resume, retrigger, cancel, and callback. It records an audit trail and returns either the run view or a caller-defined response.
 
 ## 2. System context
 
@@ -77,7 +77,7 @@ flowchart TB
 | Filters | Block cross-site writes when `Sec-Fetch-Site` is present and is not `same-origin` or `none`. Reject bodies over `chainline.max-payload-bytes`. Require the API key on management and run routes |
 | Controllers | Connections, scripts, workflows, runs, hooks, audit, health, mocks |
 | Catalog | Persist connections, scripts, and workflows. Merge blank secrets on update. Redact secrets on read |
-| Engine | Create runs, walk steps, checkpoint, pause, resume, cancel, compensate, and map the caller response |
+| Engine | Create runs, walk steps, checkpoint, pause, resume, retrigger, cancel, compensate, and map the caller response |
 | Connectors | Perform one external call and return a `StepResult` |
 | Store | JPA entities for connections, scripts, workflows, runs, run steps, and audit events |
 
@@ -156,7 +156,7 @@ stateDiagram-v2
 | `running` | The engine is executing, or an async start has been accepted |
 | `paused` | Execution stopped at a checkpoint. A `wait` step also pauses the run |
 | `failed` | A step failed after retries, a guard failed, or a wait timed out. The checkpoint remains |
-| `succeeded` | Every required step finished |
+| `succeeded` | Every required step finished. The run stays finished. Retrigger starts a new run with the stored input |
 | `cancelled` | Cancel was requested from `running` or `paused` |
 
 ### Start
@@ -177,6 +177,8 @@ flowchart TD
 ```
 
 The run context starts as `{ input, steps: {} }`. Each successful step writes its output under `steps.<stepId>`.
+
+A successful run stays finished. Retriggering it starts a new run of the same workflow with the stored input. `POST /api/runs/{id}` with `{ "action": "retrigger" }` does that and returns the new run view. The console Retrigger button uses the same action. Starting the workflow again also works. An idempotency key that already belongs to the successful run returns that run on start. Retrigger rejects that same key with 409. Retrigger is allowed for a succeeded run.
 
 ### Execute
 
@@ -451,7 +453,7 @@ flowchart TB
   HookCaller -->|hook body| P1
   D4 -->|stored key| P1
   P1 -->|catalog write or read| P2
-  P1 -->|start, pause, resume, cancel, callback| P3
+  P1 -->|start, pause, resume, retrigger, cancel, callback| P3
   P1 -->|audit query| D3
   D5 -->|missing catalog ids| P2
   P2 -->|connection, script, workflow| D1
@@ -522,14 +524,14 @@ The engine keeps the full checkpoint, including secrets, in D2. Reads returned t
 | POST | `/api/workflows/validate` | API key | Validate a definition without saving |
 | POST | `/api/workflows/{id}/validate` | API key | Validate a saved workflow |
 | POST | `/api/workflows/{id}/dry-run` | API key | Plan a run without side effects |
-| POST | `/api/workflows/{id}/runs` | API key | Start, pause, resume, or cancel |
+| POST | `/api/workflows/{id}/runs` | API key | Start, pause, resume, retrigger, or cancel |
 | POST | `/api/hooks/{workflowId}` | Webhook auth required unless type is none | Start a run from a webhook body |
 | POST | `/api/connections/test` | API key | Test an unsaved connection |
 | POST | `/api/connections/{id}/dry-run` | API key | Plan a connection check without calling it |
 | GET | `/api/dashboard/daily-failures` | API key | Daily failure counts and reasons. Optional `days` and `zone` |
 | GET | `/api/runs` | API key | Runs filtered by `workflowId`, `status`, `limit`, and `offset`. The default page is 100 |
 | GET | `/api/runs/{id}` | API key | Run state, `failedStepId`, and step checkpoints |
-| POST | `/api/runs` | API key | Pause, resume, callback, or cancel |
+| POST | `/api/runs` | API key | Pause, resume, callback, retrigger, or cancel |
 | POST | `/api/runs/{id}` | API key | Same control actions for that run |
 | GET | `/api/audit` | API key | Audit events. Optional `limit` and `offset`. The default page is 200 |
 | GET | `/api/audit/runs/{runId}` | API key | Audit events for one run |
