@@ -301,6 +301,9 @@ public class CatalogService {
             throw new ApiException(404, "Workflow not found: " + id);
         }
         JsonNode definition = body.has("definition") ? body.get("definition") : body;
+        if (definition instanceof ObjectNode object) {
+            applyDefaultRetry(object);
+        }
         validator.requireValid(definition, false);
         Instant now = Instant.now();
         if (entity == null) {
@@ -402,6 +405,22 @@ public class CatalogService {
             case "ora" -> "oracle";
             default -> value;
         };
+    }
+
+    private void applyDefaultRetry(ObjectNode definition) {
+        ObjectNode resilience = definition.has("resilience") && definition.get("resilience").isObject()
+                ? (ObjectNode) definition.get("resilience")
+                : definition.putObject("resilience");
+        if (!resilience.has("maxAttempts") && !resilience.has("maxTries") && !resilience.has("tries")) {
+            resilience.put("maxAttempts", 3);
+        }
+        if (!resilience.has("backoffMs") && !resilience.has("retryGapMs") && !resilience.has("gapMs")
+                && !resilience.has("retryGapSeconds") && !resilience.has("backoffSeconds")) {
+            resilience.put("backoffMs", 400);
+        }
+        if (!resilience.has("backoffMultiplier")) {
+            resilience.put("backoffMultiplier", 2.0);
+        }
     }
 
     private void rejectIfReferenced(String kind, String id) {

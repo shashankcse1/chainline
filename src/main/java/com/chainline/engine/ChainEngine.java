@@ -1340,8 +1340,8 @@ public class ChainEngine {
 
     private StepResult runResolvedStep(RunEntity run, JsonNode definition, JsonNode resolvedStep, ObjectNode context, String storedId) {
         JsonNode resilience = mergeResilience(definition.path("resilience"), resolvedStep.path("resilience"));
-        int maxAttempts = resilience.path("maxAttempts").asInt(properties.getDefaultMaxAttempts());
-        int backoffMs = resilience.path("backoffMs").asInt(properties.getDefaultBackoffMs());
+        int maxAttempts = retryAttempts(resilience);
+        int backoffMs = retryGapMs(resilience);
         double multiplier = resilience.path("backoffMultiplier").asDouble(properties.getDefaultBackoffMultiplier());
         String connectionId = resolvedStep.path("connectionId").asText(null);
         StepResult last = StepResult.fail("Step did not run", null);
@@ -1534,6 +1534,38 @@ public class ChainEngine {
             return false;
         }
         return candidate.has("when");
+    }
+
+    private int retryAttempts(JsonNode resilience) {
+        if (resilience.has("maxAttempts")) {
+            return Math.max(1, resilience.path("maxAttempts").asInt(properties.getDefaultMaxAttempts()));
+        }
+        if (resilience.has("maxTries")) {
+            return Math.max(1, resilience.path("maxTries").asInt(properties.getDefaultMaxAttempts()));
+        }
+        if (resilience.has("tries")) {
+            return Math.max(1, resilience.path("tries").asInt(properties.getDefaultMaxAttempts()));
+        }
+        return Math.max(1, properties.getDefaultMaxAttempts());
+    }
+
+    private int retryGapMs(JsonNode resilience) {
+        if (resilience.has("backoffMs")) {
+            return Math.max(0, resilience.path("backoffMs").asInt(properties.getDefaultBackoffMs()));
+        }
+        if (resilience.has("retryGapMs")) {
+            return Math.max(0, resilience.path("retryGapMs").asInt(properties.getDefaultBackoffMs()));
+        }
+        if (resilience.has("gapMs")) {
+            return Math.max(0, resilience.path("gapMs").asInt(properties.getDefaultBackoffMs()));
+        }
+        if (resilience.has("retryGapSeconds")) {
+            return Math.max(0, (int) Math.round(resilience.path("retryGapSeconds").asDouble() * 1000));
+        }
+        if (resilience.has("backoffSeconds")) {
+            return Math.max(0, (int) Math.round(resilience.path("backoffSeconds").asDouble() * 1000));
+        }
+        return Math.max(0, properties.getDefaultBackoffMs());
     }
 
     private JsonNode mergeResilience(JsonNode workflow, JsonNode step) {

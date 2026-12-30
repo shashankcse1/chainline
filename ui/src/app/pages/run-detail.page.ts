@@ -10,7 +10,19 @@ interface RunView {
   error?: string | null;
   currentStepId?: string | null;
   failedStepId?: string | null;
-  steps: Array<{ stepId: string; status: string; error?: string | null; output?: unknown }>;
+  steps: Array<{
+    stepId: string;
+    status: string;
+    attempt?: number;
+    error?: string | null;
+    output?: unknown;
+  }>;
+}
+
+interface AuditRow {
+  action: string;
+  entityId?: string | null;
+  detail?: { attempt?: number; error?: string | null };
 }
 
 @Component({
@@ -25,10 +37,15 @@ interface RunView {
       <section class="panel">
         <h2>{{ run()!.id }}</h2>
         <p>
-          {{ run()!.workflowId }}
+          <a [routerLink]="['/workflows', run()!.workflowId]">{{ run()!.workflowId }}</a>
           <span class="status" [class]="run()!.status">{{ run()!.status }}</span>
         </p>
-        @if (run()!.error) {
+        @if (run()!.status === 'failed') {
+          <p class="banner error">
+            Failed at {{ run()!.failedStepId || 'an unknown step' }}.
+            {{ run()!.error || 'No error text was stored.' }}
+          </p>
+        } @else if (run()!.error) {
           <p>{{ run()!.error }}</p>
         }
         <div class="row">
@@ -39,30 +56,51 @@ interface RunView {
         </div>
       </section>
 
-      <section class="panel stack">
-        <h2>Callback</h2>
-        <label>Payload JSON <textarea [(ngModel)]="callback" name="callback"></textarea></label>
-        <button type="button" (click)="sendCallback()">Send callback</button>
-      </section>
-
       <section class="panel">
-        <h2>Steps</h2>
+        <h2>Orchestration</h2>
         @if (run()!.steps.length === 0) {
           <p class="muted">No step checkpoints yet.</p>
         } @else {
           <table class="run-steps">
-            <thead><tr><th>Step</th><th>Status</th><th>Output</th></tr></thead>
+            <thead><tr><th>Step</th><th>Status</th><th>Attempts</th><th>Result</th></tr></thead>
             <tbody>
               @for (step of run()!.steps; track step.stepId) {
-                <tr>
+                <tr [class.failed-step]="step.status === 'failed' || step.stepId === run()!.failedStepId">
                   <td data-label="Step">{{ step.stepId }}</td>
                   <td data-label="Status"><span class="status" [class]="step.status">{{ step.status }}</span></td>
-                  <td data-label="Output"><pre>{{ step.error || stringify(step.output) }}</pre></td>
+                  <td data-label="Attempts">{{ step.attempt || 0 }}</td>
+                  <td data-label="Result"><pre>{{ step.error || stringify(step.output) }}</pre></td>
                 </tr>
               }
             </tbody>
           </table>
         }
+      </section>
+
+      <section class="panel">
+        <h2>Retries</h2>
+        @if (retries().length === 0) {
+          <p class="muted">No retry events for this run.</p>
+        } @else {
+          <table>
+            <thead><tr><th>Step</th><th>Attempt</th><th>Error</th></tr></thead>
+            <tbody>
+              @for (event of retries(); track $index) {
+                <tr>
+                  <td data-label="Step">{{ event.entityId }}</td>
+                  <td data-label="Attempt">{{ event.detail?.attempt || '—' }}</td>
+                  <td data-label="Error">{{ event.detail?.error || '—' }}</td>
+                </tr>
+              }
+            </tbody>
+          </table>
+        }
+      </section>
+
+      <section class="panel stack">
+        <h2>Callback</h2>
+        <label>Payload JSON <textarea [(ngModel)]="callback" name="callback"></textarea></label>
+        <button type="button" (click)="sendCallback()">Send callback</button>
       </section>
     }
   `,
@@ -71,6 +109,7 @@ export class RunDetailPage implements OnInit {
   private readonly api = inject(ApiService);
   private readonly route = inject(ActivatedRoute);
   readonly run = signal<RunView | null>(null);
+  readonly retries = signal<AuditRow[]>([]);
   readonly loading = signal(true);
   callback = '{\n  "ticket": "cb-9"\n}';
 
@@ -85,6 +124,9 @@ export class RunDetailPage implements OnInit {
       next: (run) => {
         this.run.set(run);
         this.loading.set(false);
+        this.api.get<AuditRow[]>(`/api/audit/runs/${id}`).subscribe({
+          next: (events) => this.retries.set(events.filter((event) => event.action === 'step.retry')),
+        });
       },
       error: () => this.loading.set(false),
     });

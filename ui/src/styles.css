@@ -162,6 +162,7 @@ th, td {
 .status.succeeded { background: #d9efe3; }
 .status.failed, .status.cancelled { background: #f8d9d9; }
 .status.running, .status.paused { background: #f8ebc8; }
+.failed-step { background: #fdecec; }
 pre {
   margin: 0;
   white-space: pre-wrap;

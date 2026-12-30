@@ -9,6 +9,7 @@ interface RunRow {
   status: string;
   startedAt: string;
   error?: string | null;
+  failedStepId?: string | null;
 }
 
 @Component({
@@ -34,13 +35,15 @@ interface RunRow {
         <p class="muted">No runs match these filters.</p>
       } @else {
         <table>
-          <thead><tr><th>Run</th><th>Workflow</th><th>Status</th><th>Started</th></tr></thead>
+          <thead><tr><th>Run</th><th>Workflow</th><th>Status</th><th>Failed step</th><th>Error</th><th>Started</th></tr></thead>
           <tbody>
             @for (run of rows(); track run.id) {
               <tr>
                 <td data-label="Run"><a [routerLink]="['/runs', run.id]">{{ run.id }}</a></td>
                 <td data-label="Workflow">{{ run.workflowId }}</td>
                 <td data-label="Status"><span class="status" [class]="run.status">{{ run.status }}</span></td>
+                <td data-label="Failed step">{{ run.failedStepId || '—' }}</td>
+                <td data-label="Error">{{ run.error || '—' }}</td>
                 <td data-label="Started">{{ run.startedAt }}</td>
               </tr>
             }

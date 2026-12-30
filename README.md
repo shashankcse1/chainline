@@ -87,7 +87,7 @@ Config files can be JSON or YAML: `connections.json`, `scripts.json`, `workflows
 
 ## Operator console
 
-The Angular console manages connections, scripts, and workflows, then starts, pauses, resumes, and inspects runs.
+The Angular console manages connections, scripts, and workflows, then starts, pauses, resumes, and inspects runs. A workflow page shows the step orchestration, the auto-retry settings, and recent runs with the failed step. A run page highlights the failed step, the attempt count, and each retry.
 
 ```bash
 cd ui
@@ -2049,11 +2049,11 @@ Workflow-level or step-level `resilience` controls retries:
 "resilience": {
   "maxAttempts": 3,
   "backoffMs": 200,
-  "backoffMultiplier": 2
+  "backoffMultiplier": 1
 }
 ```
 
-Defaults are 3 attempts, 400 ms backoff, and a 2.0 multiplier. Each connection also has a circuit breaker: after 5 failures it opens for 30 seconds.
+`maxAttempts` is the number of tries. `tries` and `maxTries` are accepted as the same setting. The time gap between retries is `backoffMs`. `retryGapMs`, `gapMs`, `retryGapSeconds`, and `backoffSeconds` are also accepted. A step can set its own `resilience` to override the workflow. Defaults are 3 tries and a 400 ms gap. Saving a workflow writes those defaults when `resilience` is missing, so a failed connector step is retried automatically. Each connection also has a circuit breaker: after 5 failures it opens for 30 seconds. The operator console sets the number of tries and the gap, in milliseconds, seconds, or minutes, and shows which step failed.
 
 Set `"continueOnError": true` to store the failed output and continue with the next step.
 
