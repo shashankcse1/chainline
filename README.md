@@ -89,7 +89,7 @@ Config files can be JSON or YAML: `connections.json`, `scripts.json`, `workflows
 
 ## Operator console
 
-The Angular console manages connections, scripts, and workflows, then starts, pauses, resumes, and inspects runs. A workflow page shows the step orchestration, the auto-retry settings, and recent runs with the failed step. A run page highlights the failed step, the attempt count, and each retry. The Failures page is a daily dashboard: failure counts by day, plus each failure reason with the failed step, workflow, and recent run ids. Connection Test and Dry run write their result under the connections table, so scroll down if the table is long.
+The Angular console manages connections, scripts, and workflows, then starts, pauses, resumes, and inspects runs. A workflow page shows the step orchestration, the auto-retry settings, and recent runs with the failed step. A run page highlights the failed step, the attempt count, and each retry. Each step also shows the resolved endpoint and the payload that was passed, with secrets redacted. The Failures page is a daily dashboard: failure counts by day, plus each failure reason with the failed step, workflow, and recent run ids. Connection Test and Dry run write their result under the connections table, so scroll down if the table is long.
 
 ```bash
 cd ui
@@ -2332,7 +2332,7 @@ Every `/api` call except `/api/hooks/{workflowId}` needs `Authorization: Bearer 
 | POST | `/api/hooks/{workflowId}` | Start a run from a webhook body. Uses the same `response` mapping. Requires webhook auth unless the workflow sets `auth.type` to `none`. Does not use the management API key |
 | GET | `/api/dashboard/daily-failures` | Daily failed-run counts and failure reasons. Optional `days` (1 to 90, default 14) and `zone` (default `UTC`) |
 | GET | `/api/runs` | Recent runs. Optional `workflowId`, `status`, `limit`, and `offset` |
-| GET | `/api/runs/{id}` | Run state, checkpoints, and step output |
+| GET | `/api/runs/{id}` | Run state, checkpoints, resolved step input, and step output |
 | POST | `/api/runs` | Pause, resume, callback, or cancel a run from the body |
 | POST | `/api/runs/{id}` | Pause, resume, callback, or cancel that run from the body |
 | GET | `/api/audit` | Recent audit events. Optional `limit` and `offset` |

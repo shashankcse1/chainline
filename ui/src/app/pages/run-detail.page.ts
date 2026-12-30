@@ -3,6 +3,15 @@ import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, RouterLink } from '@angular/router';
 import { ApiService } from '../api.service';
 
+interface StepView {
+  stepId: string;
+  status: string;
+  attempt?: number;
+  error?: string | null;
+  input?: Record<string, unknown> | null;
+  output?: unknown;
+}
+
 interface RunView {
   id: string;
   workflowId: string;
@@ -10,13 +19,13 @@ interface RunView {
   error?: string | null;
   currentStepId?: string | null;
   failedStepId?: string | null;
-  steps: Array<{
-    stepId: string;
-    status: string;
-    attempt?: number;
-    error?: string | null;
-    output?: unknown;
-  }>;
+  input?: unknown;
+  steps: StepView[];
+}
+
+interface ConnectionRow {
+  id: string;
+  config?: { baseUrl?: string };
 }
 
 interface AuditRow {
@@ -57,23 +66,38 @@ interface AuditRow {
       </section>
 
       <section class="panel">
+        <h2>Run input</h2>
+        <pre>{{ stringify(run()!.input) }}</pre>
+      </section>
+
+      <section class="panel">
         <h2>Orchestration</h2>
         @if (run()!.steps.length === 0) {
           <p class="muted">No step checkpoints yet.</p>
         } @else {
-          <table class="run-steps">
-            <thead><tr><th>Step</th><th>Status</th><th>Attempts</th><th>Result</th></tr></thead>
-            <tbody>
-              @for (step of run()!.steps; track step.stepId) {
-                <tr [class.failed-step]="step.status === 'failed' || step.stepId === run()!.failedStepId">
-                  <td data-label="Step">{{ step.stepId }}</td>
-                  <td data-label="Status"><span class="status" [class]="step.status">{{ step.status }}</span></td>
-                  <td data-label="Attempts">{{ step.attempt || 0 }}</td>
-                  <td data-label="Result"><pre>{{ step.error || stringify(step.output) }}</pre></td>
-                </tr>
-              }
-            </tbody>
-          </table>
+          <div class="step-list">
+            @for (step of run()!.steps; track step.stepId) {
+              <article class="step-card" [class.failed-step]="step.status === 'failed' || step.stepId === run()!.failedStepId">
+                <div class="row">
+                  <strong>{{ step.stepId }}</strong>
+                  <span class="status" [class]="step.status">{{ step.status }}</span>
+                  <span class="muted">{{ step.attempt || 0 }} attempt{{ (step.attempt || 0) === 1 ? '' : 's' }}</span>
+                </div>
+                <p class="muted">Endpoint</p>
+                <pre>{{ endpoint(step) }}</pre>
+                <div class="step-io">
+                  <div>
+                    <p class="muted">Payload</p>
+                    <pre>{{ payloadText(step) }}</pre>
+                  </div>
+                  <div>
+                    <p class="muted">Result</p>
+                    <pre>{{ step.error || stringify(step.output) }}</pre>
+                  </div>
+                </div>
+              </article>
+            }
+          </div>
         }
       </section>
 
@@ -104,6 +128,15 @@ interface AuditRow {
       </section>
     }
   `,
+  styles: [`
+    .step-list { display: grid; gap: 14px; }
+    .step-card { border: 1px solid #eee7db; border-radius: 12px; padding: 12px; }
+    .step-card p { margin: 10px 0 6px; }
+    .step-io { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    @media (max-width: 720px) {
+      .step-io { grid-template-columns: 1fr; }
+    }
+  `],
 })
 export class RunDetailPage implements OnInit {
   private readonly api = inject(ApiService);
@@ -111,6 +144,7 @@ export class RunDetailPage implements OnInit {
   readonly run = signal<RunView | null>(null);
   readonly retries = signal<AuditRow[]>([]);
   readonly loading = signal(true);
+  private readonly baseUrls = signal<Record<string, string>>({});
   callback = '{\n  "ticket": "cb-9"\n}';
 
   ngOnInit(): void {
@@ -120,6 +154,17 @@ export class RunDetailPage implements OnInit {
   reload(): void {
     const id = this.route.snapshot.paramMap.get('id') ?? '';
     this.loading.set(true);
+    this.api.get<ConnectionRow[]>('/api/connections').subscribe({
+      next: (rows) => {
+        const urls: Record<string, string> = {};
+        for (const row of rows) {
+          if (row.config?.baseUrl) {
+            urls[row.id] = row.config.baseUrl;
+          }
+        }
+        this.baseUrls.set(urls);
+      },
+    });
     this.api.get<RunView>(`/api/runs/${id}`).subscribe({
       next: (run) => {
         this.run.set(run);
@@ -148,5 +193,59 @@ export class RunDetailPage implements OnInit {
 
   stringify(value: unknown): string {
     return JSON.stringify(value ?? {}, null, 2);
+  }
+
+  endpoint(step: StepView): string {
+    const input = step.input ?? {};
+    const method = typeof input['method'] === 'string' ? input['method'] : '';
+    const path = typeof input['path'] === 'string' ? input['path'] : '';
+    const connectionId = typeof input['connectionId'] === 'string' ? input['connectionId'] : '';
+    const base = connectionId ? this.baseUrls()[connectionId] : '';
+    if (method || path) {
+      const target = base && path ? `${base.replace(/\/$/, '')}${path.startsWith('/') ? path : `/${path}`}` : path || base;
+      const query = input['query'] && typeof input['query'] === 'object'
+        ? `?${new URLSearchParams(Object.entries(input['query'] as Record<string, unknown>).map(([key, value]) => [key, String(value)])).toString()}`
+        : '';
+      return [method, `${target || connectionId}${query}`].filter(Boolean).join(' ');
+    }
+    if (typeof input['sql'] === 'string') {
+      return input['sql'];
+    }
+    if (typeof input['scriptId'] === 'string') {
+      return `script ${input['scriptId']}`;
+    }
+    if (typeof input['operation'] === 'string' && path) {
+      return `${input['operation']} ${path}`;
+    }
+    const type = typeof input['type'] === 'string' ? input['type'] : 'step';
+    return connectionId ? `${type} ${connectionId}` : type;
+  }
+
+  payload(step: StepView): unknown {
+    const input = step.input ?? {};
+    if (input['body'] !== undefined) {
+      return input['body'];
+    }
+    if (input['args'] !== undefined) {
+      return input['args'];
+    }
+    if (input['query'] !== undefined) {
+      return input['query'];
+    }
+    if (input['content'] !== undefined) {
+      return input['content'];
+    }
+    if (input['values'] !== undefined) {
+      return input['values'];
+    }
+    if (input['variables'] !== undefined) {
+      return input['variables'];
+    }
+    return null;
+  }
+
+  payloadText(step: StepView): string {
+    const value = this.payload(step);
+    return value == null ? 'No request body' : this.stringify(value);
   }
 }
