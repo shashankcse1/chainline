@@ -2,11 +2,11 @@
 
 Chainline is a Java 21 Spring Boot service that runs configuration-defined integration chains. A caller saves connections, scripts, and workflows as JSON or YAML. The engine then runs those workflows with no application code for each new chain.
 
-The service listens on port `43147`. Runtime state is an H2 file at `./data/chainline`. Sample catalog files load from `./config` on startup when an id is not already stored. The same process also runs as a single Kubernetes replica, with `/app/data` on a persistent volume and the API key supplied by the `chainline` secret. The Angular operator console is served from that process.
+The service listens on port `43147`. Runtime state is an H2 file at `./data/chainline`. Sample catalog files load from `./config` on startup when an id is not already stored. The same process also runs as a single Kubernetes replica, with `/app/data` on a persistent volume and the API key supplied by the `chainline` secret. The Angular operator console is served from that process. Locally it also runs on port `43148` and proxies `/api`, `/health`, and `/mock` to `43147`. The console saves the API key in the browser session, then manages connections, scripts, and workflows. A workflow page sets the number of tries and the retry gap. A failed run page names `failedStepId` and highlights that step.
 
 ## 1. Purpose
 
-A workflow is an ordered set of steps. Each step can call REST, GraphQL, SOAP, MySQL, SQL Server, Snowflake, H2, Active Directory over JNDI, a saved bash or PowerShell script, a local file, SFTP, or object storage. Later steps read the run input or any earlier step output through templates such as `{{input.orderId}}` and `{{steps.fetchOrder.body.customerId}}`.
+A workflow is an ordered set of steps. Each step can call REST, GraphQL, SOAP, MySQL, SQL Server, Snowflake, Oracle, H2, Active Directory over JNDI, a saved bash or PowerShell script, a local file, SFTP, or object storage. Later steps read the run input, local variables, or any earlier step output through templates such as `{{input.orderId}}`, `{{vars.region}}`, and `{{steps.fetchOrder.body.customerId}}`.
 
 The service also owns run control: start, pause, resume, cancel, and callback. It records an audit trail and returns either the run view or a caller-defined response.
 
@@ -15,7 +15,7 @@ The service also owns run control: start, pause, resume, cancel, and callback. I
 ```mermaid
 flowchart LR
   Operator[Operator or client] -->|API key| API[Chainline HTTP API]
-  External[External system] -->|optional webhook secret or HMAC| Hook[POST /api/hooks]
+  External[External system] -->|webhook secret, HMAC, or auth type none| Hook[POST /api/hooks]
   API --> Catalog[Catalog]
   API --> Engine
   Hook --> Engine
@@ -29,10 +29,10 @@ flowchart LR
 | Actor | How it enters | What it can do |
 | --- | --- | --- |
 | Operator or client | `/api/**` with `Authorization: Bearer` or `X-Chainline-Key` | Save catalog objects, start and control runs, read runs and audit |
-| External system | `POST /api/hooks/{workflowId}` | Start a run. Uses the workflow webhook secret or HMAC when configured |
+| External system | `POST /api/hooks/{workflowId}` | Start a run. Webhook auth is required unless the workflow sets `auth.type` to `none` |
 | Wait timer | In-process, every 250 ms | Fail a paused wait whose deadline has passed |
 
-`/health` and `/mock/**` stay open. Mock endpoints are local fixtures for the sample workflows.
+`/health` stays open and reports whether the catalog database is up and whether audit is stored in H2 or MySQL. `/mock/**` accepts loopback callers only. Mock endpoints are local fixtures for the sample workflows.
 
 ## 3. Runtime shape
 
@@ -85,7 +85,7 @@ Connector calls run on virtual threads, limited by `chainline.thread-pool-size` 
 
 ## 4. Configuration model
 
-A connection has `id`, `name`, `kind`, and `config`. Kinds are `rest`, `mysql`, `sqlserver`, `snowflake`, `h2`, `ad`, `file`, `sftp`, and `storage`. Secrets in config can be literal values or `${ENV_NAME}` placeholders resolved at call time.
+A connection has `id`, `name`, `kind`, and `config`. Kinds are `rest`, `mysql`, `sqlserver`, `snowflake`, `oracle`, `h2`, `ad`, `script`, `file`, `sftp`, and `storage`. Secrets in config can be literal values or `${ENV_NAME}` placeholders resolved at call time. A saved connection can be tested or dry-run. A failed test returns HTTP 502.
 
 A script has `id`, `runtime` (`bash` or `powershell`), `source`, and optional `timeoutMs`.
 
@@ -93,7 +93,8 @@ A workflow definition has:
 
 - `steps`: required non-empty array. Each step needs `id`
 - `input`: optional required fields and property types
-- `resilience`: default retries, backoff, and multiplier
+- `variables`: optional local variables, read later as `{{vars.name}}`
+- `resilience`: number of tries and the gap between retries
 - `timeoutMs`: optional whole-run deadline from `startedAt`
 - `mode`: `serial` (default) or `parallel`
 - `trigger.webhook`
@@ -133,7 +134,7 @@ Management authentication:
 3. The caller sends `Authorization: Bearer <key>` or `X-Chainline-Key`.
 4. A missing or wrong key returns 401 and writes `api.auth.fail`.
 
-Webhook authentication is separate. If the workflow sets `trigger.webhook.auth`, the hook must present a shared secret header or an HMAC-SHA256 signature of the raw body. If that auth is omitted, the hook stays open.
+Webhook authentication is separate from the management API key. A hook is rejected unless the workflow sets `trigger.webhook.auth`. `sharedSecret` compares a header with the configured secret. `hmac` checks an HMAC-SHA256 signature of the raw body. A local sample can opt out with `"auth": { "type": "none" }`.
 
 ## 6. Run lifecycle
 
@@ -250,11 +251,11 @@ flowchart TD
 | `filter`, `flatten`, `groupBy`, `aggregate`, `chunk` | Array helpers |
 | `transaction` | Runs several database steps on one connection and commits or rolls back |
 
-A step `when` can use `path` with `equals`, `notEquals`, `truthy`, or `exists`. Templates resolve against `input`, `steps`, and loop variables.
+A step `when` can use `path` with `equals`, `notEquals`, `truthy`, or `exists`. Templates resolve against `input`, `vars`, `steps`, and loop variables. A `transform` step applies rename, defaults, omit, and pick in that order.
 
 ### Retry and circuit breaker
 
-Workflow `resilience` supplies defaults. A step can override them. Defaults are 3 attempts, 400 ms backoff, and multiplier 2.0. Every failure is retried until attempts are exhausted.
+Workflow `resilience` supplies defaults. A step can override them. `maxAttempts` is the number of tries. `tries` and `maxTries` are accepted as the same setting. The gap is `backoffMs`, and `retryGapMs`, `gapMs`, `retryGapSeconds`, and `backoffSeconds` are also accepted. Defaults are 3 tries, a 400 ms gap, and multiplier 2.0. Saving a workflow writes the try and gap defaults when they are missing. Every failure is retried until attempts are exhausted. A failed run stores `failedStepId`.
 
 Each connection has an in-memory circuit. After `circuit-failure-threshold` failures (default 5), the circuit opens for `circuit-reset-ms` (default 30000). The next call after that window is a half-open trial. A success closes the circuit.
 
@@ -271,7 +272,7 @@ Every connector step names a `connectionId`. The engine loads the connection, re
 | Connector | Call path | Guards |
 | --- | --- | --- |
 | REST | HTTP method, JSON, form, multipart, or download. Auth: none, basic, bearer, API key, custom headers, OAuth2 client credentials, refresh token, JWT bearer, Azure AD, managed identity, mTLS | HTTP scheme, outbound host check, redirect check, GraphQL `errors`, SOAP `Fault` |
-| JDBC | Table select/insert/update/delete/upsert, bulk update, procedure, parameterized `query`/`execute`, or a transaction | Identifier quoting, bound parameters, JDBC URL kind check, no SQL comments or stacked statements |
+| JDBC | MySQL, SQL Server, Snowflake, Oracle, and H2. Table select/insert/update/delete/upsert, bulk update, procedure, parameterized `query`/`execute`, or a transaction | Identifier quoting, bound parameters, JDBC URL kind check, no SQL comments or stacked statements |
 | JNDI | search, lookup, authenticate, add, modify, delete, compare | `ldap://` or `ldaps://` only. Structured filters escape values. Referrals ignored by default |
 | Script | Writes the saved source to an owner-only temp file and runs bash or PowerShell. Stdin is `{ input, args, steps }` | Runtime allow-list, timeout, output size limit |
 | File | read, write, list, delete under the connection root | Normalized path and real-path check, including symbolic links |
@@ -331,7 +332,7 @@ erDiagram
 
 The engine keeps the full checkpoint, including secrets, so resume can continue. API reads of runs, workflows, connections, and audit events pass through secret redaction. A redacted field is returned as an empty string with `<field>Set: true`.
 
-`GET /api/runs` returns the latest 100 runs. `GET /api/audit` returns the latest 200 events.
+`GET /api/runs` returns 100 runs by default and accepts `limit` and `offset`. `GET /api/audit` returns 200 events by default and accepts the same paging parameters.
 
 ## 10. Audit flow
 
@@ -342,6 +343,8 @@ flowchart LR
   Trim --> DB[(audit_events)]
   Trim --> Log[Application log]
 ```
+
+Audit events stay in the catalog H2 database unless `CHAINLINE_AUDIT_JDBC_URL` is set. When that URL is set, the same redacted events are written to MySQL.
 
 | Actor | When |
 | --- | --- |
@@ -371,7 +374,8 @@ Templates in the body resolve against `input`, `steps`, and `run`. Pause and can
 | Boundary | Rule |
 | --- | --- |
 | Management API | API key required when authentication is enabled |
-| Webhook | Optional shared secret or HMAC of the raw body |
+| Webhook | Required shared secret or HMAC of the raw body, unless the workflow sets `auth.type` to `none` |
+| Mock fixtures | Loopback callers only |
 | Browser write | Cross-site mutating request blocked when `Sec-Fetch-Site` is present and is not `same-origin` or `none` |
 | Payload | `Content-Length` and hook bodies cannot exceed `max-payload-bytes` |
 | State database | Local H2 file. Console disabled. Not opened for other processes |
@@ -505,15 +509,16 @@ The engine keeps the full checkpoint, including secrets, in D2. Reads returned t
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
-| GET | `/health` | Open | Liveness |
+| GET | `/health` | Open | Liveness, catalog database, and audit store |
 | GET/POST | `/api/connections` | API key | List or create connections |
-| GET/PUT/DELETE | `/api/connections/{id}` | API key | Read, update, or delete a connection |
-| POST | `/api/connections/{id}/test` | API key | Test a saved connection |
+| GET/PUT/DELETE | `/api/connections/{id}` | API key | Read, update, or delete a connection. PUT returns 404 when the id is missing. DELETE returns 409 while a workflow still references it |
+| POST | `/api/connections/{id}/test` | API key | Test a saved connection. A failed probe returns HTTP 502 |
+| POST | `/api/connections/dry-run` | API key | Plan an unsaved connection check without calling it |
 | GET/POST | `/api/scripts` | API key | List or create scripts |
 | GET/PUT/DELETE | `/api/scripts/{id}` | API key | Read, update, or delete a script |
 | GET | `/api/schema` | API key | Connection kinds, step types, and the agent loop |
 | GET/POST | `/api/workflows` | API key | List or create workflows |
-| GET/PUT/DELETE | `/api/workflows/{id}` | API key | Read, update, or delete a workflow |
+| GET/PUT/DELETE | `/api/workflows/{id}` | API key | Read, update, or delete a workflow. PUT returns 404 when the id is missing |
 | POST | `/api/workflows/validate` | API key | Validate a definition without saving |
 | POST | `/api/workflows/{id}/validate` | API key | Validate a saved workflow |
 | POST | `/api/workflows/{id}/dry-run` | API key | Plan a run without side effects |
@@ -521,9 +526,9 @@ The engine keeps the full checkpoint, including secrets, in D2. Reads returned t
 | POST | `/api/hooks/{workflowId}` | Webhook auth required unless type is none | Start a run from a webhook body |
 | POST | `/api/connections/test` | API key | Test an unsaved connection |
 | POST | `/api/connections/{id}/dry-run` | API key | Plan a connection check without calling it |
-| GET | `/api/runs` | API key | Latest 100 runs, optionally filtered by `workflowId` and `status` |
-| GET | `/api/runs/{id}` | API key | Run state and step checkpoints |
+| GET | `/api/runs` | API key | Runs filtered by `workflowId`, `status`, `limit`, and `offset`. The default page is 100 |
+| GET | `/api/runs/{id}` | API key | Run state, `failedStepId`, and step checkpoints |
 | POST | `/api/runs` | API key | Pause, resume, callback, or cancel |
 | POST | `/api/runs/{id}` | API key | Same control actions for that run |
-| GET | `/api/audit` | API key | Latest 200 audit events |
+| GET | `/api/audit` | API key | Audit events. Optional `limit` and `offset`. The default page is 200 |
 | GET | `/api/audit/runs/{runId}` | API key | Audit events for one run |

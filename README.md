@@ -81,13 +81,15 @@ mvn test
 curl -s http://127.0.0.1:43147/health
 ```
 
+A healthy process returns `status` `ok`, `database` `up`, and `audit` `h2` or `mysql`.
+
 Management calls under `/api`, except `/api/hooks`, require an API key. Set `CHAINLINE_API_KEY`, or read the generated key from `./data/api-key`. Send it as `Authorization: Bearer <key>` or `X-Chainline-Key: <key>`. `/health` stays open. `/mock` accepts loopback callers only.
 
 Config files can be JSON or YAML: `connections.json`, `scripts.json`, `workflows.json`, or the same names with `.yml` / `.yaml`. After the first load, change a saved id through the API. Restarting the service does not overwrite an id that is already stored.
 
 ## Operator console
 
-The Angular console manages connections, scripts, and workflows, then starts, pauses, resumes, and inspects runs. A workflow page shows the step orchestration, the auto-retry settings, and recent runs with the failed step. A run page highlights the failed step, the attempt count, and each retry.
+The Angular console manages connections, scripts, and workflows, then starts, pauses, resumes, and inspects runs. A workflow page shows the step orchestration, the auto-retry settings, and recent runs with the failed step. A run page highlights the failed step, the attempt count, and each retry. Connection Test and Dry run write their result under the connections table, so scroll down if the table is long.
 
 ```bash
 cd ui
@@ -112,7 +114,7 @@ kubectl -n chainline port-forward svc/chainline 43147:43147
 kubectl -n chainline get secret chainline -o jsonpath='{.data.api-key}' | base64 -d
 ```
 
-Set `CHAINLINE_API_KEY` in the secret before the first start if you want to choose the key yourself. Keep the replica count at 1. A second pod cannot open the same H2 file.
+Set `CHAINLINE_API_KEY` in the secret before the first start if you want to choose the key yourself. Keep the replica count at 1. A second pod cannot open the same H2 file. The packaged deployment stores audit events in that H2 file. Set `CHAINLINE_AUDIT_JDBC_URL`, `CHAINLINE_AUDIT_USERNAME`, and `CHAINLINE_AUDIT_PASSWORD` on the container when audit should go to MySQL.
 
 ## Agent guide
 
@@ -145,9 +147,11 @@ Useful service settings in `application.yml`:
 | `chainline.max-steps` | `50` | Maximum declared steps, including nested branch, loop, and parallel steps |
 | `chainline.default-max-attempts` | `3` | Default retry count |
 | `chainline.default-backoff-ms` | `400` | Default retry backoff |
+| `chainline.max-delay-ms` | `86400000` | Longest single delay, 24 hours by default |
 | `chainline.thread-pool-size` | `32` | Maximum connector calls that can run at the same time |
 | `chainline.api-auth-enabled` | `true` | Requires an API key on management and run endpoints |
 | `chainline.api-key` | empty | API key. If empty, Chainline writes one to `./data/api-key`. `CHAINLINE_API_KEY` overrides it |
+| `chainline.audit.url` | empty | MySQL JDBC URL for audit events. `CHAINLINE_AUDIT_JDBC_URL` overrides it. Empty keeps audit in H2 |
 
 ## Configuration model
 
@@ -185,6 +189,7 @@ Start a run like this. `action` belongs in the body:
 ```bash
 curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
   -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -d '{ "action": "start", "input": { "orderId": "1001" } }'
 ```
 
@@ -339,7 +344,10 @@ Authentication lives on the **connection**, not on each step. Every step that us
 Create a REST connection:
 
 ```bash
-curl -s http://127.0.0.1:43147/api/connections -H 'Content-Type: application/json' -d '{
+curl -s http://127.0.0.1:43147/api/connections \
+  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
+  -d '{
   "id": "orders-api",
   "name": "Orders API",
   "kind": "rest",
@@ -993,6 +1001,7 @@ The sample workflow `empty-search` fails when `/mock/search` returns `[]`:
 
 ```bash
 curl -s http://127.0.0.1:43147/api/workflows/empty-search/runs \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -H 'Content-Type: application/json' \
   -d '{ "action": "start", "input": { "q": "missing" } }'
 ```
@@ -1056,12 +1065,14 @@ The sample workflow `array-notify` searches `/mock/search?q=all`, then posts one
 
 ```bash
 curl -s http://127.0.0.1:43147/api/workflows/array-notify/runs \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -H 'Content-Type: application/json' \
   -d '{ "action": "start", "input": { "q": "all" } }'
 ```
 
 ```bash
 curl -s http://127.0.0.1:43147/api/workflows/nested-notify/runs \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -H 'Content-Type: application/json' \
   -d '{ "action": "start", "input": { "groups": [ { "people": [ { "id": "p-1", "name": "Riley" }, { "id": "p-2", "name": "Morgan" } ] } ] } }'
 ```
@@ -1187,6 +1198,7 @@ The samples `if-else`, `switch-route`, and `branch-and-switch` show these branch
 
 ```bash
 curl -s http://127.0.0.1:43147/api/workflows/if-else/runs \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -H 'Content-Type: application/json' \
   -d '{ "action": "start", "input": { "q": "riley.chen" } }'
 ```
@@ -1195,6 +1207,7 @@ curl -s http://127.0.0.1:43147/api/workflows/if-else/runs \
 
 ```bash
 curl -s http://127.0.0.1:43147/api/workflows/switch-route/runs \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -H 'Content-Type: application/json' \
   -d '{ "action": "start", "input": { "status": "open" } }'
 ```
@@ -1205,6 +1218,7 @@ The sample `branch-and-switch` searches, updates or creates, then routes on `inp
 
 ```bash
 curl -s http://127.0.0.1:43147/api/workflows/branch-and-switch/runs \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -H 'Content-Type: application/json' \
   -d '{ "action": "start", "input": { "q": "riley.chen", "status": "open" } }'
 ```
@@ -1307,6 +1321,7 @@ Duration text accepts `ms`, `s`, `m`, `h`, and `d`, including words such as `sec
 
 ```bash
 curl -s http://127.0.0.1:43147/api/runs/<runId> \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -H 'Content-Type: application/json' \
   -d '{ "action": "callback", "payload": { "ticket": "cb-9" } }'
 ```
@@ -1402,6 +1417,7 @@ The sample `compensate-shipment` creates a shipment, fails on `/mock/erp`, then 
 
 ```bash
 curl -s http://127.0.0.1:43147/api/workflows/compensate-shipment/runs \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -H 'Content-Type: application/json' \
   -d '{ "action": "start", "input": { "orderId": "1001" } }'
 ```
@@ -1585,12 +1601,14 @@ The samples `serial-and-parallel`, `workflow-parallel`, and `parallel-lookups` s
 
 ```bash
 curl -s http://127.0.0.1:43147/api/workflows/serial-and-parallel/runs \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -H 'Content-Type: application/json' \
   -d '{ "action": "start", "input": { "orderId": "1001", "people": [ { "id": "p-1" }, { "id": "p-2" } ] } }'
 ```
 
 ```bash
 curl -s http://127.0.0.1:43147/api/workflows/workflow-parallel/runs \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -H 'Content-Type: application/json' \
   -d '{ "action": "start", "input": { "orderId": "1001" } }'
 ```
@@ -1703,7 +1721,7 @@ If any child fails, the transaction rolls back. The successful output includes `
 
 ### Transform step
 
-A `transform` step resolves `value`, then can rename, default, omit, or pick fields. It does not call a connector. Dry-run computes the transformed value when every template is resolved.
+A `transform` step resolves `value`, then applies `rename`, `defaults`, `omit`, and `pick` in that order. `pick` uses the field names after rename. The step does not call a connector. Dry-run computes the transformed value when every template is resolved.
 
 ```json
 {
@@ -1736,6 +1754,7 @@ The sample `parallel-lookups` joins two REST calls, then maps the joined fields:
 
 ```bash
 curl -s http://127.0.0.1:43147/api/workflows/parallel-lookups/runs \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -H 'Content-Type: application/json' \
   -d '{ "action": "start", "input": { "orderId": "1001" } }'
 ```
@@ -1868,6 +1887,7 @@ The sample `page-and-poll` collects every mock page, then waits until `/mock/job
 
 ```bash
 curl -s http://127.0.0.1:43147/api/workflows/page-and-poll/runs \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -H 'Content-Type: application/json' \
   -d '{ "action": "start", "input": { "jobId": "job-1" } }'
 ```
@@ -1978,6 +1998,7 @@ The same mapping applies to `POST /api/workflows/{id}/runs`, `POST /api/hooks/{w
 
 ```bash
 curl -s -D - http://127.0.0.1:43147/api/workflows/static-response/runs \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -H 'Content-Type: application/json' \
   -d '{ "action": "start", "input": { "q": "riley.chen" } }'
 ```
@@ -2069,6 +2090,7 @@ Start a run from the body. Omit `async`, or set it to `false`, to wait for the r
 
 ```bash
 curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -H 'Content-Type: application/json' \
   -d '{ "action": "start", "async": true, "input": { "orderId": "1001" } }'
 ```
@@ -2079,6 +2101,7 @@ Pause a running run. The current step is allowed to finish, then the run status 
 
 ```bash
 curl -s http://127.0.0.1:43147/api/runs/<runId> \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -H 'Content-Type: application/json' \
   -d '{ "action": "pause" }'
 ```
@@ -2086,7 +2109,8 @@ curl -s http://127.0.0.1:43147/api/runs/<runId> \
 Inspect the checkpoint:
 
 ```bash
-curl -s http://127.0.0.1:43147/api/runs/<runId>
+curl -s http://127.0.0.1:43147/api/runs/<runId> \
+  -H "Authorization: Bearer $(cat ./data/api-key)"
 ```
 
 A paused run looks like this:
@@ -2111,6 +2135,7 @@ Resume a paused or failed run from the body. Resume waits for the remaining step
 
 ```bash
 curl -s http://127.0.0.1:43147/api/runs/<runId> \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -H 'Content-Type: application/json' \
   -d '{ "action": "resume" }'
 ```
@@ -2119,12 +2144,14 @@ The same actions can be sent with `runId` in the body:
 
 ```bash
 curl -s http://127.0.0.1:43147/api/runs \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -H 'Content-Type: application/json' \
   -d '{ "action": "pause", "runId": "<runId>" }'
 ```
 
 ```bash
 curl -s http://127.0.0.1:43147/api/workflows/fulfill-order/runs \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -H 'Content-Type: application/json' \
   -d '{ "action": "resume", "runId": "<runId>" }'
 ```
@@ -2147,6 +2174,7 @@ Cancel a running or paused run from the body. The current step is allowed to fin
 
 ```bash
 curl -s http://127.0.0.1:43147/api/runs/<runId> \
+  -H "Authorization: Bearer $(cat ./data/api-key)" \
   -H 'Content-Type: application/json' \
   -d '{ "action": "cancel" }'
 ```
@@ -2276,7 +2304,7 @@ Every `/api` call except `/api/hooks/{workflowId}` needs `Authorization: Bearer 
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/health` | Liveness |
+| GET | `/health` | Liveness. Reports `database` and whether audit is `h2` or `mysql` |
 | GET/POST | `/api/connections` | List or create connections. Requires the API key |
 | GET/PUT/DELETE | `/api/connections/{id}` | Read, update, or delete a connection |
 | POST | `/api/connections/{id}/test` | Test a saved connection. A failed probe returns HTTP 502 |
