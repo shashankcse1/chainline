@@ -6,6 +6,8 @@ Chainline is a Java microservice that runs configuration-defined integration cha
 
 - [What it does](#what-it-does)
 - [Run locally](#run-locally)
+- [Operator console](#operator-console)
+- [Run on Kubernetes](#run-on-kubernetes)
 - [Agent guide](#agent-guide)
 - [Configuration model](#configuration-model)
 - [Chaining and templates](#chaining-and-templates)
@@ -82,6 +84,35 @@ curl -s http://127.0.0.1:43147/health
 Management calls under `/api`, except `/api/hooks`, require an API key. Set `CHAINLINE_API_KEY`, or read the generated key from `./data/api-key`. Send it as `Authorization: Bearer <key>` or `X-Chainline-Key: <key>`. `/health` and `/mock` stay open.
 
 Config files can be JSON or YAML: `connections.json`, `scripts.json`, `workflows.json`, or the same names with `.yml` / `.yaml`. After the first load, change a saved id through the API. Restarting the service does not overwrite an id that is already stored.
+
+## Operator console
+
+The Angular console manages connections, scripts, and workflows, then starts, pauses, resumes, and inspects runs.
+
+```bash
+cd ui
+npm install
+npm start
+```
+
+The console listens on port `43148` and proxies `/api`, `/health`, and `/mock` to the service on `43147`. Save the API key in the console before loading catalog data. A production build is copied into the service image, so the same pages are served from the service port after `./k8s/deploy.sh`.
+
+## Run on Kubernetes
+
+Chainline runs as one replica. The H2 state file lives on a volume mounted at `/app/data`. The image includes the Angular console, the sample catalog, bash, and Python 3.
+
+```bash
+./k8s/deploy.sh
+kubectl -n chainline port-forward svc/chainline 43147:43147
+```
+
+`k8s/deploy.sh` builds `chainline:0.1.0`, creates the `chainline` secret when it is missing, and applies the manifests in `k8s/`. Read the API key with:
+
+```bash
+kubectl -n chainline get secret chainline -o jsonpath='{.data.api-key}' | base64 -d
+```
+
+Set `CHAINLINE_API_KEY` in the secret before the first start if you want to choose the key yourself. Keep the replica count at 1. A second pod cannot open the same H2 file.
 
 ## Agent guide
 

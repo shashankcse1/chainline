@@ -1,0 +1,44 @@
+<div class="shell">
+  <aside class="nav">
+    <a routerLink="/" class="brand">
+      <span class="mark">CL</span>
+      <span>
+        <strong>Chainline</strong>
+        <small>Integration console</small>
+      </span>
+    </a>
+    <nav>
+      <a routerLink="/" routerLinkActive="active" [routerLinkActiveOptions]="{ exact: true }">Overview</a>
+      <a routerLink="/connections" routerLinkActive="active">Connections</a>
+      <a routerLink="/scripts" routerLinkActive="active">Scripts</a>
+      <a routerLink="/workflows" routerLinkActive="active">Workflows</a>
+      <a routerLink="/runs" routerLinkActive="active">Runs</a>
+      <a routerLink="/audit" routerLinkActive="active">Audit</a>
+    </nav>
+  </aside>
+
+  <main class="main">
+    <header class="top">
+      <div>
+        <p class="eyebrow">Operator console</p>
+        <h1>Run and inspect integration chains</h1>
+      </div>
+      <form class="keybox" (ngSubmit)="saveKey()">
+        <label for="api-key">API key</label>
+        <div class="keyrow">
+          <input id="api-key" name="apiKey" type="password" [(ngModel)]="keyDraft" autocomplete="off" placeholder="Paste the management key" />
+          <button type="submit">Save key</button>
+        </div>
+      </form>
+    </header>
+
+    @if (!api.apiKey()) {
+      <p class="banner">Save the API key from <code>CHAINLINE_API_KEY</code> or <code>./data/api-key</code> before calling the management API.</p>
+    }
+    @if (api.lastError()) {
+      <p class="banner error">{{ api.lastError() }}</p>
+    }
+
+    <router-outlet />
+  </main>
+</div>

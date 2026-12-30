@@ -1,5 +1,9 @@
 target/
 data/
+ui/node_modules/
+ui/dist/
+ui/.angular/
+src/main/resources/static/
 .idea/
 *.iml
 .classpath

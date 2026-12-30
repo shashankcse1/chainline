@@ -2,7 +2,7 @@
 
 Chainline is a Java 21 Spring Boot service that runs configuration-defined integration chains. A caller saves connections, scripts, and workflows as JSON or YAML. The engine then runs those workflows with no application code for each new chain.
 
-The service listens on port `43147`. Runtime state is an H2 file at `./data/chainline`. Sample catalog files load from `./config` on startup when an id is not already stored.
+The service listens on port `43147`. Runtime state is an H2 file at `./data/chainline`. Sample catalog files load from `./config` on startup when an id is not already stored. The same process also runs as a single Kubernetes replica, with `/app/data` on a persistent volume and the API key supplied by the `chainline` secret. The Angular operator console is served from that process.
 
 ## 1. Purpose
 
@@ -387,6 +387,7 @@ A caller who holds the API key can still save and run scripts and parameterized 
 These are current design limits of the single process:
 
 - Circuit-breaker state lives in memory.
+- Kubernetes runs one replica because the H2 file cannot be shared.
 - A run left `running` by a process stop is not automatically recovered on the next start.
 - Resume uses the latest saved workflow definition.
 - Retries apply to every failure. There is no `retryOn` list and no `Retry-After` handling.

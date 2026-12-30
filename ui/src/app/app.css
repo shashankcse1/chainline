@@ -1,0 +1,125 @@
+.shell {
+  min-height: 100vh;
+  display: grid;
+  grid-template-columns: 240px 1fr;
+}
+
+.nav {
+  background: #12202b;
+  color: #e7eef3;
+  padding: 24px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+
+.brand {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  color: inherit;
+  text-decoration: none;
+}
+
+.brand small,
+.eyebrow {
+  display: block;
+  color: #8aa0ae;
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.mark {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  background: #d97706;
+  color: #1b1206;
+  font-weight: 700;
+}
+
+.nav nav {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.nav a {
+  color: #d5e2ea;
+  text-decoration: none;
+  padding: 10px 12px;
+  border-radius: 8px;
+}
+
+.nav a.active,
+.nav a:hover {
+  background: #1d3342;
+}
+
+.main {
+  padding: 28px;
+}
+
+.top {
+  display: flex;
+  justify-content: space-between;
+  gap: 24px;
+  align-items: end;
+  margin-bottom: 20px;
+}
+
+.top h1 {
+  margin: 4px 0 0;
+  font-size: 28px;
+  overflow-wrap: anywhere;
+}
+
+.keybox label {
+  display: block;
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+
+.keyrow {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.keyrow input {
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+@media (max-width: 860px) {
+  .shell {
+    grid-template-columns: 1fr;
+  }
+
+  .main {
+    padding: 16px;
+    min-width: 0;
+  }
+
+  .nav nav {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .nav a {
+    padding: 8px 10px;
+  }
+
+  .top {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .top h1 {
+    font-size: 22px;
+  }
+}
